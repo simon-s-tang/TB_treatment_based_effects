@@ -1,0 +1,264 @@
+---
+title: "0. Input files"
+subtitle: "Public reference files and protein-domain inputs"
+author: "Simon Tang"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+<!-- ==========================================================================
+     0_Input.Rmd — downloads the public reference files and prepares the
+     protein-domain inputs used by 1_DGE.Rmd, 2_AS.Rmd and 3_APA.Rmd
+
+     INPUTS
+       input/2_AS/{SE,A3SS,A5SS,MXE,RI}.MATS.JC.txt
+
+     OUTPUTS
+       input/1_DGE/msigdb_2026.1_hallmark.tsv      MSigDB 2026.1 Hallmark gene sets
+       input/2_AS/hits_domain.rds                  protein domains per splicing event
+       input/2_AS/protein_feature_total.rds        Ensembl 115 protein features
+       input/3_APA/miR_Family_Info.txt             TargetScan 8.0 miRNA families
+       input/3_APA/mirblood_pbmc_miRNAs.txt        PBMC-expressed miRNAs (miR-Blood)
+       input/3_APA/Homo_sapiens_TarBase-v9.tsv.gz  TarBase v9 miRNA target sites
+       input/3_APA/POSTAR2_sites/<RBP>.sites.tsv.gz  CLIP sites of 34 RBPs (POSTAR2)
+     ========================================================================== -->
+
+```{r knitr_options, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# 0. Setup
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(SpliceImpactR)
+  library(data.table)
+})
+```
+
+All paths are relative to the repo root.
+
+```{r paths}
+dge_dir <- file.path("input", "1_DGE")
+as_dir  <- file.path("input", "2_AS")
+apa_dir <- file.path("input", "3_APA")
+for (input_folder in c(dge_dir, as_dir, apa_dir))
+  dir.create(input_folder, recursive = TRUE, showWarnings = FALSE)
+dge_dir <- normalizePath(dge_dir)
+as_dir  <- normalizePath(as_dir)
+apa_dir <- normalizePath(apa_dir)
+
+hallmark_file <- file.path(dge_dir, "msigdb_2026.1_hallmark.tsv")
+postar_dir    <- file.path(apa_dir, "POSTAR2_sites")
+
+knitr::opts_knit$set(root.dir = tempdir())
+```
+
+Every analysis parameter is set here.
+
+```{r parameters}
+options(timeout = 3600)   # Time to wait to download from the POSTAR2 database
+
+## Protein domains (2_AS)
+gencode_release <- 49L   # transcript model
+ensembl_release <- 115L  # protein features
+event_types     <- c("SE", "A3SS", "A5SS", "MXE", "RI")
+fdr_threshold   <- 0.05  # rMATS FDR
+psi_threshold   <- 0.10  # minimum |dPSI| (change in percent spliced in)
+coverage_gate   <- 5     # minimum mean junction reads (inclusion + skipping, both groups)
+
+## For SpliceImpactR, all feature databases are fetched (feature_dbs_all)
+## feature_dbs_structural are the ones used to call a domain gained or lost.
+feature_dbs_all        <- c("interpro", "pfam", "gene3d", "elm", "mobidblite",
+                            "seg", "ncoils", "tmhmm", "signalp")
+feature_dbs_structural <- c("interpro", "pfam", "gene3d", "elm")
+
+## miRNA and RBP references (3_APA)
+rbps <- c("ELAVL1", "FMR1", "FXR1", "FXR2", "HNRNPA1", "HNRNPA2B1", "HNRNPC", "HNRNPF",
+          "HNRNPH1", "HNRNPK", "IGF2BP1", "IGF2BP2", "IGF2BP3", "KHDRBS1", "LIN28A",
+          "LIN28B", "MBNL2", "PCBP2", "PTBP1", "QKI", "RBFOX2", "RBM47", "RBM5", "SF3B4",
+          "SFPQ", "SRSF1", "SRSF7", "SRSF9", "TARDBP", "TIA1", "U2AF2", "YBX3", "YTHDC1",
+          "ZRANB2") # all the RBPs that had a matching transite motif in the significantly gained or lost 3' UTR segments.
+```
+
+# 1. Gene sets (1_DGE)
+
+```{r hallmark_gene_sets}
+hallmark_sets <- msigdbr::msigdbr(species = "Homo sapiens", collection = "H")
+write.table(hallmark_sets[, c("gs_name", "gene_symbol")], hallmark_file,
+            sep = "\t", quote = FALSE, row.names = FALSE)
+```
+
+# 2. Protein domains (2_AS)
+
+```{r transcript_annotation}
+## First use downloads GENCODE v49 files into the BiocFileCache for SpliceImpactR
+annotation <- get_annotation(load = "link", species = "human", release = gencode_release)
+annotation_table <- as.data.table(annotation$annotations)
+```
+
+```{r protein_features}
+feature_tables <- lapply(setNames(feature_dbs_all, feature_dbs_all), function(feature_db)
+  get_protein_features(biomaRt_databases = feature_db, gtf_df = annotation_table,
+                       sequences = annotation$sequences, species = "human",
+                       release = ensembl_release, timeout = 600))
+protein_feature_total <- get_comprehensive_annotations(feature_tables)
+
+## Converts amino-acid feature intervals to exon coordinates.
+exon_features <- get_exon_features(gtf_dt = annotation_table, feat = protein_feature_total)
+```
+
+```{r significant_events}
+## load_rmats() takes a one-row sample frame pointing at the rMATS directory.
+## The column aliases are the names keep_sig_pairs() expects.
+sample_frame <- data.frame(path = as_dir, sample_name = "paired_comparison",
+                           condition = "treatment", stringsAsFactors = FALSE)
+all_events <- load_rmats(sample_frame, use = "JC", event_types = event_types)
+setDT(all_events)
+all_events[, `:=`(padj = FDR, delta_psi = IncLevelDifference, p.value = PValue,
+                  event_id = paste0(event_type, "_", ID),
+                  geneSymbol = gsub('"', '', geneSymbol),
+                  GeneID = gsub('"|\\..*$', '', GeneID))]
+
+## Mean over the four junction-count fields (inclusion and skipping, both groups).
+mean_junction_reads <- function(inclusion_1, skipping_1, inclusion_2, skipping_2)
+  mean(c(suppressWarnings(as.numeric(strsplit(inclusion_1, ",")[[1]])),
+         suppressWarnings(as.numeric(strsplit(skipping_1, ",")[[1]])),
+         suppressWarnings(as.numeric(strsplit(inclusion_2, ",")[[1]])),
+         suppressWarnings(as.numeric(strsplit(skipping_2, ",")[[1]]))), na.rm = TRUE)
+all_events[, mean_reads := mapply(mean_junction_reads, IJC_SAMPLE_1, SJC_SAMPLE_1,
+                                  IJC_SAMPLE_2, SJC_SAMPLE_2)]
+covered_events <- all_events[!is.na(mean_reads) & mean_reads >= coverage_gate]
+significant_events <- keep_sig_pairs(covered_events, padj_thr = fdr_threshold,
+                                     dpsi_thr = psi_threshold)
+setDT(significant_events)
+
+## get_rmats() renames events to "TYPE:N" in order of appearance within each
+## type; keep the map back to the rMATS ids.
+event_id_map <- significant_events[, .(our_event_id = event_id, event_type, geneSymbol,
+                                       GeneID, dPSI = IncLevelDifference, FDR)][
+                , si_event_id := paste0(event_type, ":", seq_len(.N)), by = event_type]
+```
+
+```{r transcript_pairs}
+event_coordinates <- suppressWarnings(get_rmats(copy(significant_events)[, event_id := NULL]))
+matched_events <- get_matched_events_chunked(event_coordinates, annotation_table, chunk_size = 2000)
+matched_sequences <- attach_sequences(matched_events, annotation$sequences)
+
+## get_pairs() fails with a data.table join error - this pairs inclusion/exclusion transcript manually.
+transcript_pairs <- tryCatch(
+  get_pairs(matched_sequences, source = "paired"),
+  error = function(e) {
+    matched_table <- as.data.table(matched_sequences)
+    shared_columns  <- intersect(c("event_id", "event_type", "gene_id", "chr", "strand"),
+                                 names(matched_table))
+    isoform_columns <- setdiff(names(matched_table), shared_columns)
+    inclusion <- copy(matched_table[form == "INC"])
+    exclusion <- copy(matched_table[form == "EXC"])
+    paired_ids <- intersect(inclusion$event_id, exclusion$event_id)
+    inclusion <- inclusion[event_id %chin% paired_ids]
+    exclusion <- exclusion[event_id %chin% paired_ids]
+    setnames(inclusion, isoform_columns, paste0(isoform_columns, "_case"))
+    setnames(exclusion, isoform_columns, paste0(isoform_columns, "_control"))
+    merge(inclusion, exclusion, by = shared_columns)
+  })
+setDT(transcript_pairs)
+```
+
+```{r domain_differences}
+hits_domain <- as.data.table(get_domains(transcript_pairs, exon_features,
+                                         show_protein_domains = TRUE))
+hits_domain <- merge(hits_domain,
+                     event_id_map[, .(si_event_id, our_event_id, geneSymbol, GeneID, dPSI, FDR)],
+                     by.x = "event_id", by.y = "si_event_id", all.x = TRUE)
+
+## Keep only entries from the structural databases
+keep_structural <- function(domain_entries) {
+  entries <- unlist(domain_entries)
+  if (!length(entries)) return(character(0))
+  entries[tolower(sub(";.*$", "", entries)) %chin% feature_dbs_structural | !grepl(";", entries)]
+}
+hits_domain[, `:=`(case_only_struct    = lapply(case_only_domains_list, keep_structural),
+                   control_only_struct = lapply(control_only_domains_list, keep_structural))]
+hits_domain[, `:=`(case_only_struct_n    = lengths(case_only_struct),
+                   control_only_struct_n = lengths(control_only_struct))]
+```
+
+```{r save_domain_inputs}
+saveRDS(protein_feature_total, file.path(as_dir, "protein_feature_total.rds"))
+saveRDS(hits_domain, file.path(as_dir, "hits_domain.rds"))
+```
+
+# 3. miRNA and RBP references (3_APA)
+
+`GRCh38_NoOverlap_full.gtf` (poly(A)-site windows) is in the Zenodo record.
+
+**TargetScan 8.0 miRNA families.**
+
+```{r targetscan}
+targetscan_zip <- tempfile(fileext = ".zip")
+download.file("https://www.targetscan.org/vert_80/vert_80_data_download/miR_Family_Info.txt.zip",
+              targetscan_zip, mode = "wb")
+unzip(targetscan_zip, files = "miR_Family_Info.txt", exdir = apa_dir)
+```
+
+**PBMC-expressed miRNAs from miR-Blood** (Jehn et al. 2024, GEO GSE225872).
+
+```{r mirblood}
+## Expressed: median RPM >= 2 across the samples of at least one of five PBMC
+## components. Columns 1-2 are sRNA_type and subclass_name; sample columns are
+## named <component>__P<n>.
+mirblood_file <- tempfile(fileext = ".csv.gz")
+download.file(paste0("https://ftp.ncbi.nlm.nih.gov/geo/series/GSE225nnn/GSE225872/suppl/",
+                     "GSE225872_miRSort_combined__ngs_aggregated-23.11.1__log2RPM%2B1_expression_data.csv.gz"),
+              mirblood_file, mode = "wb")
+mirblood_matrix  <- read.csv(mirblood_file, check.names = FALSE)
+mirna_rows       <- mirblood_matrix[mirblood_matrix$sRNA_type == "miRNA", ]
+sample_component <- sub("__P[0-9]+$", "", colnames(mirblood_matrix)[-(1:2)])
+expressed <- sapply(c("B_cells", "CD4", "CD8", "NK_cells", "Monocytes"), function(component)
+  apply(mirna_rows[, -(1:2)][, sample_component == component], 1, median) >= log2(2 + 1))
+pbmc_mirnas <- paste0("hsa-", mirna_rows$subclass_name[rowSums(expressed) > 0])
+
+## miR-Blood names each precursor copy separately (hsa-let-7a-1-5p, hsa-let-7a-2-5p).
+## The copy index is dropped (hsa-let-7a-5p) unless TargetScan (miRBase names)
+## lists the copy-indexed ID itself.
+copy_index_pattern <- "^(hsa-(miR|let)-[0-9]+[a-z]?)-[0-9]+(-[35]p)$"
+targetscan_ids <- read.delim(file.path(apa_dir, "miR_Family_Info.txt"),
+                             check.names = FALSE)[["MiRBase ID"]]
+drop_copy_index <- grepl(copy_index_pattern, pbmc_mirnas) & !pbmc_mirnas %in% targetscan_ids
+pbmc_mirnas[drop_copy_index] <- sub(copy_index_pattern, "\\1\\3", pbmc_mirnas[drop_copy_index])
+writeLines(sort(unique(pbmc_mirnas)), file.path(apa_dir, "mirblood_pbmc_miRNAs.txt"))
+```
+
+**TarBase v9 miRNA target sites.**
+
+```{r tarbase}
+download.file("https://dianalab.e-ce.uth.gr/tarbasev9/data/Homo_sapiens_TarBase-v9.tsv.gz",
+              file.path(apa_dir, "Homo_sapiens_TarBase-v9.tsv.gz"), mode = "wb")
+```
+
+**POSTAR2 CLIP binding sites** of 34 RBPs (hg38).
+
+```{r postar}
+## For 3_APA.Rmd, call the following columns: chr, start, end, strand, RBP,
+## protocol, cell line, region, gene. 
+dir.create(postar_dir, showWarnings = FALSE)
+for (rbp in rbps) {
+  sites_file <- file.path(postar_dir, paste0(rbp, ".sites.tsv.gz"))
+  if (file.exists(sites_file)) next
+  archive_file <- tempfile(fileext = ".zip")
+  download.file(sprintf("http://111.198.139.65/download/human_RBP/%s.binding.sites.zip", rbp),
+                archive_file, mode = "wb")
+  system(paste("unzip -p", archive_file,
+               "| awk -F'\\t' 'BEGIN{OFS=\"\\t\"} NF>=20 {print $1,$2,$3,$6,$7,$8,$9,$19,$20}'",
+               "| gzip >", sites_file))
+}
+```
+
+```{r session_info}
+sessionInfo()
+```

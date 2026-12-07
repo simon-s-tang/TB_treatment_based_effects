@@ -1,0 +1,432 @@
+---
+title: "4. Integrating the three layers"
+subtitle: "Gene expression, splicing and 3'UTR polyadenylation compared side by side"
+author: "Simon Tang"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+<!-- ==========================================================================
+     4_integrated_analysis.Rmd — Results section 4: comparing the three layers
+
+     INPUTS
+       input/1_DGE/
+         features.csv                  sample sheet; uses sample, time,
+                                       patient_id
+         msigdb_2026.1_hallmark.tsv    MSigDB 2026.1 Hallmark gene sets
+       output/1_DGE/
+         deseq_results.csv             DESeq2 results, After vs Before
+         vst_matrix.csv                variance-stabilised expression
+         GSEA_Cluster_Output.csv       gene sets of the Fig 1B network
+       output/2_AS/
+         dase_fdr_events.csv           events at FDR < 0.05, flagged DASE or not
+         significant_events.csv        the DASEs with their rMATS columns
+         psi_matrix_covered.csv.gz     PSI of every covered event, per library
+         psi_event_meta.csv            one metadata row per PSI-matrix row
+       output/3_APA/
+         apa_test_results.csv          every tested pair
+         apa_significant_events.csv    significant pairs
+         pud_matrix.csv                per-library PUD of each pair
+         dapa_regions.csv              differential 3'UTR regions
+
+     OUTPUTS
+       output/tables/Table_S5_DASE_DEG_GSEA_overlap.xlsx   Supplementary Table S5
+       output/tables/Table_S6_DAPA_DEG_GSEA_overlap.xlsx   Supplementary Table S6
+       output/figures/Fig4A.svg                Figure 4A (gene overlap)
+       output/figures/Fig4D.svg, Fig4E.svg, Fig4F.svg   Figure 4D-F (dispersion)
+     Figure 4B (MZB1 sashimi plot) and 4C (MZB1 transcript models) are made by
+     4_integrated_analysis_plot_4B.py and 4_integrated_analysis_plot_4C.py.
+     ========================================================================== -->
+
+```{r knitr_options, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# 0. Setup
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(org.Hs.eg.db)
+  library(reactome.db)
+  library(ggVennDiagram)
+  library(cowplot)
+  library(svglite)
+  library(writexl)
+  library(tidyverse)
+})
+```
+
+All paths are relative to the repo root.
+
+```{r paths}
+figure_dir <- file.path("output", "figures")
+table_dir  <- file.path("output", "tables")
+for (output_folder in c(figure_dir, table_dir))
+  dir.create(output_folder, recursive = TRUE, showWarnings = FALSE)
+
+sample_sheet_file     <- file.path("input", "1_DGE", "features.csv")
+hallmark_file         <- file.path("input", "1_DGE", "msigdb_2026.1_hallmark.tsv")
+dge_results_file      <- file.path("output", "1_DGE", "deseq_results.csv")
+vst_matrix_file       <- file.path("output", "1_DGE", "vst_matrix.csv")
+gsea_clusters_file    <- file.path("output", "1_DGE", "GSEA_Cluster_Output.csv")
+dase_events_file      <- file.path("output", "2_AS", "dase_fdr_events.csv")
+dase_significant_file <- file.path("output", "2_AS", "significant_events.csv")
+psi_matrix_file       <- file.path("output", "2_AS", "psi_matrix_covered.csv.gz")
+psi_meta_file         <- file.path("output", "2_AS", "psi_event_meta.csv")
+apa_results_file      <- file.path("output", "3_APA", "apa_test_results.csv")
+apa_significant_file  <- file.path("output", "3_APA", "apa_significant_events.csv")
+pud_matrix_file       <- file.path("output", "3_APA", "pud_matrix.csv")
+dapa_regions_file     <- file.path("output", "3_APA", "dapa_regions.csv")
+```
+
+Every analysis parameter is set here.
+
+```{r parameters}
+random_seed <- 12345
+set.seed(random_seed)
+
+## Timepoints, as coded in the `time` column of the sample sheet.
+timepoint_before <- "before"
+timepoint_after  <- "after"
+
+event_types <- c("SE", "A3SS", "A5SS", "MXE", "RI")
+
+## Significance calls
+fdr_threshold        <- 0.05  # FDR, all layers
+deg_log2fc_threshold <- 1.5   # |log2FC| for DEGs
+```
+
+# 1. Input data
+
+```{r load_inputs}
+sample_sheet <- read.csv(sample_sheet_file)
+
+## Patients sampled at both timepoints, with their two libraries.
+paired_samples <- inner_join(
+  sample_sheet %>% filter(time == timepoint_before) %>%
+    dplyr::select(patient_id, sample_before = sample),
+  sample_sheet %>% filter(time == timepoint_after) %>%
+    dplyr::select(patient_id, sample_after = sample),
+  by = "patient_id") %>%
+  arrange(patient_id)
+
+paired_patients       <- paired_samples$patient_id
+paired_sample_columns <- c(paired_samples$sample_before, paired_samples$sample_after)
+group_vector   <- factor(rep(c(timepoint_before, timepoint_after), each = nrow(paired_samples)),
+                         levels = c(timepoint_before, timepoint_after))
+patient_vector <- c(paired_patients, paired_patients)
+
+dge_results      <- read.csv(dge_results_file)
+dase_events      <- read.csv(dase_events_file)
+dase_significant <- read.csv(dase_significant_file)
+apa_results      <- read.csv(apa_results_file)
+apa_significant  <- read.csv(apa_significant_file)
+dapa_regions     <- read.csv(dapa_regions_file)
+gsea_clusters    <- read.csv(gsea_clusters_file, stringsAsFactors = FALSE)
+```
+
+# 2. Gene overlap between the layers (Figure 4A)
+
+```{r gene_overlap}
+deg_genes <- unique(dge_results$GeneSymbol[
+  !is.na(dge_results$padj) & dge_results$padj < fdr_threshold &
+  abs(dge_results$log2FoldChange) > deg_log2fc_threshold])
+dase_genes <- unique(dase_events$geneSymbol[dase_events$is_DASE])
+dapa_genes <- unique(apa_significant$gene)
+venn_sets  <- list(DAPA = dapa_genes, DEG = deg_genes, DASE = dase_genes)
+```
+
+# 3. Gene-set membership
+
+```{r gene_set_membership}
+## Full pathway membership (not the leading edge)
+entrez_to_symbols <- function(entrez_ids)
+  unique(na.omit(unname(AnnotationDbi::mapIds(org.Hs.eg.db, unique(entrez_ids),
+                                              "SYMBOL", "ENTREZID"))))
+
+hallmark_table   <- read.delim(hallmark_file, colClasses = "character",
+                               na.strings = character(0))
+hallmark_members <- split(hallmark_table$gene_symbol, hallmark_table$gs_name)
+
+get_set_members <- function(database, set_id) {
+  if (grepl("^GO_", database))
+    entrez_to_symbols(get(set_id, org.Hs.egGO2ALLEGS))
+  else if (database == "Hallmark")
+    unique(hallmark_members[[set_id]])
+  else if (database == "Reactome")
+    entrez_to_symbols(get(set_id, reactomePATHID2EXTID))
+  else stop("Unknown database: ", database)
+}
+
+gene_set_table <- gsea_clusters %>%
+  mutate(members = map2(database, ID, get_set_members))
+```
+
+# 4. DASE and DAPA genes in the expression pathways (Supplementary Tables S5, S6)
+
+**Supplementary Table S5.**
+
+```{r table_s5_dase_in_gene_sets}
+dase_ids_by_gene <- dase_significant %>%
+  mutate(event_type = factor(event_type, levels = event_types)) %>%
+  arrange(geneSymbol, event_type, ID) %>%
+  group_by(geneSymbol, event_type) %>%
+  mutate(DASE_ID = if (n() > 1) paste0(geneSymbol, "_", event_type, row_number())
+                   else paste0(geneSymbol, "_", event_type)) %>%
+  group_by(geneSymbol) %>%
+  summarise(DASE_ID = paste(DASE_ID, collapse = ", "), .groups = "drop")
+
+table_s5 <- gene_set_table %>%
+  mutate(DASE_gene = map(members, ~ intersect(dase_ids_by_gene$geneSymbol, .x))) %>%
+  dplyr::select(-members) %>%
+  unnest(DASE_gene) %>%
+  left_join(dase_ids_by_gene, by = c("DASE_gene" = "geneSymbol")) %>%
+  arrange(cluster, database, gene_set, DASE_gene) %>%
+  transmute(DASE_ID, DASE_gene,
+            Pathway_Cluster_Number = cluster,
+            Pathway_Cluster_Name   = cluster_name,
+            Pathway_Database       = database,
+            Pathway_Name           = gene_set)
+
+write_xlsx(table_s5, file.path(table_dir, "Table_S5_DASE_DEG_GSEA_overlap.xlsx"))
+```
+
+**Supplementary Table S6.**
+
+```{r table_s6_dapa_in_gene_sets}
+dapa_ids_by_gene <- dapa_regions %>%
+  arrange(gene, UTR_region) %>%
+  group_by(gene) %>%
+  summarise(DAPA_ID = paste(UTR_region, collapse = ", "), .groups = "drop")
+
+table_s6 <- gene_set_table %>%
+  mutate(DAPA_gene = map(members, ~ intersect(dapa_ids_by_gene$gene, .x))) %>%
+  dplyr::select(-members) %>%
+  unnest(DAPA_gene) %>%
+  left_join(dapa_ids_by_gene, by = c("DAPA_gene" = "gene")) %>%
+  arrange(cluster, database, gene_set, DAPA_gene) %>%
+  transmute(DAPA_ID, DAPA_gene,
+            Pathway_Cluster_Number = cluster,
+            Pathway_Cluster_Name   = cluster_name,
+            Pathway_Database       = database,
+            Pathway_Name           = gene_set)
+
+write_xlsx(table_s6, file.path(table_dir, "Table_S6_DAPA_DEG_GSEA_overlap.xlsx"))
+```
+
+# 5. Within-group dispersion on each layer (Figure 4D-F)
+
+Dispersion around each timepoint's centroid (`vegan::betadisper`), tested with a paired sign-flip:
+
+```{r dispersion_helpers}
+## Row variance ignoring NA; rows with fewer than two observations get 0.
+row_variance_na <- function(feature_matrix) {
+  n_observed   <- rowSums(!is.na(feature_matrix))
+  row_means    <- rowMeans(feature_matrix, na.rm = TRUE)
+  row_variance <- rowSums((feature_matrix - row_means)^2, na.rm = TRUE) /
+    pmax(n_observed - 1, 1)
+  row_variance[n_observed < 2 | is.na(row_variance)] <- 0
+  row_variance
+}
+
+## Z-score each feature across libraries
+zscore_features <- function(feature_matrix) {
+  row_sd <- sqrt(row_variance_na(feature_matrix))
+  feature_matrix <- feature_matrix[is.finite(row_sd) & row_sd > 0, , drop = FALSE]
+  (feature_matrix - rowMeans(feature_matrix, na.rm = TRUE)) /
+    sqrt(row_variance_na(feature_matrix))
+}
+
+## Distance of every library to its timepoint's centroid
+distance_to_centroid <- function(feature_matrix, group) {
+  library_features <- t(feature_matrix)
+  library_features <- library_features[, colSums(!is.na(library_features)) > 0, drop = FALSE]
+  n_libraries <- nrow(library_features)
+  distance_matrix <- matrix(0, n_libraries, n_libraries)
+  for (i in seq_len(n_libraries - 1)) for (j in (i + 1):n_libraries) {
+    differences <- library_features[i, ] - library_features[j, ]
+    distance_matrix[i, j] <- distance_matrix[j, i] <-
+      sqrt(mean(differences[!is.na(differences)]^2))
+  }
+  dispersion_model <- vegan::betadisper(as.dist(distance_matrix), group, type = "centroid")
+  dispersion_model$distances
+}
+
+## Exact paired sign-flip test on the change in distance
+signflip_paired_test <- function(distances, group, patients) {
+  before <- distances[group == levels(group)[1]][order(patients[group == levels(group)[1]])]
+  after  <- distances[group == levels(group)[2]][order(patients[group == levels(group)[2]])]
+  changes       <- after - before
+  sign_patterns <- as.matrix(expand.grid(rep(list(c(-1, 1)), length(changes))))
+  list(mean_change = mean(changes),
+       p_value = mean(abs(sign_patterns %*% changes / length(changes)) >=
+                        abs(mean(changes)) - 1e-12))
+}
+
+## One layer and one feature set: z-score, measure, test
+test_dispersion <- function(feature_matrix, group, patients) {
+  centroid_distances <- distance_to_centroid(zscore_features(feature_matrix), group)
+  list(box_data = data.frame(distance = centroid_distances,
+                             group = group, patient = patients),
+       test = signflip_paired_test(centroid_distances, group, patients))
+}
+```
+
+```{r dispersion_by_layer}
+## Gene expression
+vst_matrix <- read.csv(vst_matrix_file, row.names = 1, check.names = FALSE)
+vst_paired <- as.matrix(vst_matrix[, paired_sample_columns])
+expression_feature_sets <- list(
+  fdr_significant = intersect(
+    dge_results$GeneSymbol[!is.na(dge_results$padj) & dge_results$padj < fdr_threshold],
+    rownames(vst_paired)))
+
+## Splicing
+psi_matrix     <- as.data.frame(data.table::fread(psi_matrix_file,
+                                                  colClasses = list(character = 1)))
+psi_event_meta <- read.csv(psi_meta_file, stringsAsFactors = FALSE)
+psi_paired <- as.matrix(psi_matrix[, paired_sample_columns])
+rownames(psi_paired) <- psi_matrix$event_id
+splicing_feature_sets <- list(
+  fdr_significant = intersect(
+    psi_event_meta$event_id[which(!is.na(psi_event_meta$FDR) &
+                                    psi_event_meta$FDR < fdr_threshold)],
+    rownames(psi_paired)))
+
+## APA
+pud_matrix <- read.csv(pud_matrix_file, check.names = FALSE, stringsAsFactors = FALSE)
+pud_paired <- as.matrix(pud_matrix[, paired_sample_columns])
+rownames(pud_paired) <- pud_matrix$pair_id
+apa_feature_sets <- list(
+  fdr_significant = intersect(
+    apa_results$pair_id[!is.na(apa_results$bbeb_FDR) & apa_results$bbeb_FDR < fdr_threshold],
+    rownames(pud_paired)))
+
+test_layer <- function(layer_matrix, feature_sets)
+  map(feature_sets, ~ test_dispersion(layer_matrix[.x, , drop = FALSE],
+                                      group_vector, patient_vector))
+
+dispersion_results <- list(
+  expression = test_layer(vst_paired, expression_feature_sets),
+  splicing   = test_layer(psi_paired,  splicing_feature_sets),
+  apa        = test_layer(pud_paired,  apa_feature_sets))
+```
+
+# 6. Figures
+
+## Figure style
+
+```{r figure_style}
+colour_layer <- c(Expression = "#02A99B", Splicing = "#8B2D72", APA = "#B1AE1E")
+colour_timepoint <- setNames(c("#E1AF00", "#27652C"), c(timepoint_before, timepoint_after))
+timepoint_labels <- c("Before", "After")
+
+base_font_size       <- 12
+font_size_axis_title <- 14
+font_size_axis_text  <- 12
+
+theme_set(theme_cowplot(font_size = base_font_size))
+
+theme_transparent <- theme(
+  plot.background       = element_rect(fill = "transparent", colour = NA),
+  panel.background      = element_rect(fill = "transparent", colour = NA),
+  legend.background     = element_rect(fill = "transparent", colour = NA),
+  legend.box.background = element_rect(fill = "transparent", colour = NA),
+  legend.key            = element_rect(fill = "transparent", colour = NA),
+  strip.background      = element_rect(fill = "transparent", colour = NA))
+
+save_panel <- function(plot, panel_name, width, height) {
+  output_path <- file.path(figure_dir, paste0(panel_name, ".svg"))
+  ggsave(output_path, plot + theme_transparent, device = svglite::svglite,
+         width = width, height = height, bg = "transparent")
+}
+```
+
+## Figure 4A: gene overlap of the three layers
+
+```{r fig4a_venn, fig.width = 2, fig.height = 2}
+venn_set_colours   <- c(DAPA = colour_layer[["APA"]], DEG = colour_layer[["Expression"]],
+                        DASE = colour_layer[["Splicing"]])
+size_set_names     <- 4.5
+size_region_count  <- 4
+venn_fill_alpha    <- 0.4
+venn_outline_width <- 0.6
+set_name_gap       <- 0.04
+
+venn_data  <- process_data(Venn(venn_sets))
+set_shapes <- venn_setedge(venn_data) %>%
+  left_join(dplyr::select(venn_setlabel(venn_data), id, name), by = "id")
+
+## Place each set name above (DAPA, DEG) or below (DASE) its circle
+set_name_positions <- set_shapes %>%
+  group_by(name) %>%
+  summarise(x = mean(range(X)), top = max(Y), bottom = min(Y), .groups = "drop") %>%
+  mutate(gap = set_name_gap * (top - bottom),
+         above = name != "DASE",
+         y = if_else(above, top + gap, bottom - gap),
+         vjust = if_else(above, 0, 1))
+
+plot_fig4a <- ggplot() +
+  geom_polygon(data = set_shapes, aes(X, Y, group = id, fill = name),
+               alpha = venn_fill_alpha, colour = "black", linewidth = venn_outline_width) +
+  geom_text(data = venn_regionlabel(venn_data), aes(X, Y, label = count),
+            size = size_region_count) +
+  geom_text(data = set_name_positions, aes(x, y, label = name, vjust = vjust),
+            size = size_set_names) +
+  scale_fill_manual(values = venn_set_colours, guide = "none") +
+  scale_x_continuous(expand = expansion(mult = 0.15)) +
+  scale_y_continuous(expand = expansion(mult = 0.1)) +
+  coord_equal() +
+  theme_void()
+
+print(plot_fig4a)
+save_panel(plot_fig4a, "Fig4A", width = 2, height = 2)
+```
+
+## Figure 4D-F: dispersion before and after treatment
+
+```{r fig4def_dispersion, fig.width = 4, fig.height = 4}
+font_size_panel_title <- 27
+font_size_test_text   <- 14
+
+dispersion_panels <- tribble(
+  ~panel,   ~layer,       ~title,
+  "Fig4D",  "expression", "DEG",
+  "Fig4E",  "splicing",   "DASE",
+  "Fig4F",  "apa",        "DAPA")
+
+panel_results <- map(dispersion_panels$layer, ~ dispersion_results[[.x]]$fdr_significant)
+shared_y_limits <- range(map(panel_results, ~ .x$box_data$distance) %>% unlist())
+
+plot_dispersion_box <- function(result, title) {
+  ggplot(result$box_data, aes(group, distance)) +
+    geom_boxplot(aes(fill = group), width = 0.6, alpha = 0.6, outlier.shape = NA) +
+    geom_line(aes(group = patient), colour = "grey60", linewidth = 0.4) +
+    geom_point(aes(colour = group), size = 2.5) +
+    scale_fill_manual(values = colour_timepoint, guide = "none") +
+    scale_colour_manual(values = colour_timepoint, guide = "none") +
+    scale_x_discrete(labels = timepoint_labels) +
+    coord_cartesian(ylim = shared_y_limits) +
+    labs(x = NULL, y = "Distance to centroid", title = title,
+         subtitle = sprintf("mean d = %+.3f\np = %.3g",
+                            result$test$mean_change, result$test$p_value)) +
+    theme(axis.text     = element_text(size = font_size_axis_text),
+          axis.title    = element_text(size = font_size_axis_title),
+          plot.title    = element_text(size = font_size_panel_title, face = "plain"),
+          plot.subtitle = element_text(size = font_size_test_text))
+}
+
+for (i in seq_len(nrow(dispersion_panels))) {
+  panel_plot <- plot_dispersion_box(panel_results[[i]], dispersion_panels$title[[i]])
+  print(panel_plot)
+  save_panel(panel_plot, dispersion_panels$panel[[i]], width = 4, height = 4)
+}
+```
+
+```{r session_info}
+sessionInfo()
+```

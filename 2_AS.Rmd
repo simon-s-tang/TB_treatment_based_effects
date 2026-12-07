@@ -1,0 +1,585 @@
+---
+title: "2. Alternative splicing"
+subtitle: "Differential splicing before vs after tuberculosis treatment"
+author: "Simon Tang"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+<!-- ==========================================================================
+     2_AS.Rmd — Results section 2: alternative splicing
+
+     INPUTS (input/2_AS/ unless stated)
+       SE, A3SS, A5SS, MXE, RI .MATS.JC.txt   rMATS paired output, junction counts
+       hits_domain.rds                        protein domains gained/lost per
+                                              significant event (SpliceImpactR)
+       protein_feature_total.rds              Ensembl 115 protein features
+       input/1_DGE/features.csv               sample sheet; uses sample, time,
+                                              patient_id
+       input/1_DGE/msigdb_2026.1_hallmark.tsv MSigDB 2026.1 Hallmark gene sets
+
+     OUTPUTS
+       output/2_AS/dase_fdr_events.csv        events at FDR < 0.05, flagged DASE or not
+       output/2_AS/significant_events.csv     the DASEs with their rMATS columns
+       output/2_AS/psi_matrix_covered.csv.gz  PSI of every covered event, per library
+       output/2_AS/psi_event_meta.csv         one metadata row per PSI-matrix row
+       output/figures/Fig2A.svg, Fig2B.svg, Fig2C.svg        Figure 2 panels
+       output/figures/SuppFig2A.svg ... SuppFig2E.svg        Supplementary Figure 2 panels
+       output/figures/SuppFig3.svg                           Supplementary Figure 3
+     ========================================================================== -->
+
+```{r knitr_options, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# 0. Setup
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(data.table)
+  library(clusterProfiler)
+  library(org.Hs.eg.db)
+  library(ReactomePA)
+  library(ggrepel)
+  library(cowplot)
+  library(svglite)
+  library(tidyverse)
+})
+```
+
+All paths are relative to the repo root.
+
+```{r paths}
+input_dir   <- file.path("input", "2_AS")
+shared_dir  <- file.path("input", "1_DGE")
+handoff_dir <- file.path("output", "2_AS")      # read by later sections
+figure_dir  <- file.path("output", "figures")
+for (output_folder in c(handoff_dir, figure_dir))
+  dir.create(output_folder, recursive = TRUE, showWarnings = FALSE)
+
+sample_sheet_file    <- file.path(shared_dir, "features.csv")
+hallmark_file        <- file.path(shared_dir, "msigdb_2026.1_hallmark.tsv")
+domain_hits_file     <- file.path(input_dir, "hits_domain.rds")
+domain_features_file <- file.path(input_dir, "protein_feature_total.rds")
+```
+
+Every analysis parameter is set here.
+
+```{r parameters}
+random_seed <- 12345
+set.seed(random_seed)
+
+## Timepoints, as coded in the `time` column of the sample sheet.
+timepoint_before <- "before"
+timepoint_after  <- "after"
+
+event_types <- c("SE", "A3SS", "A5SS", "MXE", "RI")
+
+## Differential splicing
+fdr_threshold      <- 0.05  # rMATS FDR
+psi_threshold      <- 0.10  # minimum |dPSI| for a DASE
+coverage_min_reads <- 5     # mean junction-count reads per sample, over all four
+                            # count fields (inclusion and skipping, both timepoints)
+
+## Pathway over-representation
+min_gene_set_size    <- 10
+max_gene_set_size    <- 500
+go_simplify_cutoff   <- 0.7
+ora_nominal_p_cutoff <- 0.05   # terms drawn in Supplementary Figure 2...
+ora_terms_shown      <- 20     # ...and at most this many terms per panel
+
+## Protein domains
+feature_databases_structural <- c("interpro", "pfam", "gene3d")
+domain_name_min_overlap      <- 0.5   # fraction of a Pfam / Gene3D signature that an
+                                      # InterPro feature must cover to lend its name (for readability/interpretability)
+```
+
+# 1. Samples and rMATS events
+
+The order in which counts per library appears in JC files matches the rMATS b1/b2 lists.
+
+```{r load_sample_sheet}
+sample_sheet <- read.csv(sample_sheet_file)
+
+paired_patients <- sort(intersect(
+  sample_sheet$patient_id[sample_sheet$time == timepoint_before],
+  sample_sheet$patient_id[sample_sheet$time == timepoint_after]))
+
+samples_before <- sample_sheet %>%
+  filter(time == timepoint_before, patient_id %in% paired_patients) %>%
+  arrange(patient_id) %>% pull(sample)
+samples_after <- sample_sheet %>%
+  filter(time == timepoint_after, patient_id %in% paired_patients) %>%
+  arrange(patient_id) %>% pull(sample)
+```
+
+```{r call_dase}
+rmats_by_type <- lapply(event_types, function(event_type) {
+  events <- read.delim(file.path(input_dir, paste0(event_type, ".MATS.JC.txt")),
+                       header = TRUE, stringsAsFactors = FALSE)
+  events$geneSymbol <- gsub('"', '', events$geneSymbol)
+  events$GeneID     <- gsub('"', '', events$GeneID)
+  events$event_type <- event_type
+  events
+})
+names(rmats_by_type) <- event_types
+
+all_events <- bind_rows(rmats_by_type)
+
+mean_junction_count <- function(inclusion_1, skipping_1, inclusion_2, skipping_2)
+  mean(c(suppressWarnings(as.numeric(strsplit(inclusion_1, ",")[[1]])),
+         suppressWarnings(as.numeric(strsplit(skipping_1,  ",")[[1]])),
+         suppressWarnings(as.numeric(strsplit(inclusion_2, ",")[[1]])),
+         suppressWarnings(as.numeric(strsplit(skipping_2,  ",")[[1]]))), na.rm = TRUE)
+
+all_events$avg_reads <- mapply(mean_junction_count,
+                               all_events$IJC_SAMPLE_1, all_events$SJC_SAMPLE_1,
+                               all_events$IJC_SAMPLE_2, all_events$SJC_SAMPLE_2)
+
+covered_events <- all_events %>%
+  filter(!is.na(avg_reads), avg_reads >= coverage_min_reads)
+
+significant_events <- covered_events %>%
+  filter(!is.na(FDR), !is.na(IncLevelDifference)) %>%
+  filter(FDR < fdr_threshold, abs(IncLevelDifference) >= psi_threshold) %>%
+  mutate(direction = ifelse(IncLevelDifference < 0, "UP", "DOWN"))
+```
+
+# 2. Differential splicing (Figure 2A, 2B)
+
+```{r summarise_dase}
+volcano_events <- covered_events %>%
+  filter(!is.na(IncLevelDifference), !is.na(FDR)) %>%
+  transmute(ID, event_type = factor(event_type, levels = event_types),
+            geneSymbol, IncLevelDifference, FDR,
+            significance = case_when(
+              FDR < fdr_threshold & IncLevelDifference <= -psi_threshold ~ "UP",
+              FDR < fdr_threshold & IncLevelDifference >=  psi_threshold ~ "DOWN",
+              TRUE ~ "Not_Sig"))
+volcano_fdr_floor <- min(volcano_events$FDR[volcano_events$FDR > 0])
+volcano_events$neglog10_fdr <- -log10(pmax(volcano_events$FDR, volcano_fdr_floor))   # rMATS FDR = 0 is floored at the smallest positive FDR
+```
+
+Hand-off files for the later sections:
+
+```{r write_dase_handoffs}
+volcano_events %>%
+  filter(FDR < fdr_threshold) %>%
+  transmute(event_type, ID, geneSymbol, IncLevelDifference, FDR,
+            is_DASE = significance != "Not_Sig") %>%
+  write.csv(file.path(handoff_dir, "dase_fdr_events.csv"), row.names = FALSE)
+
+write.csv(significant_events, file.path(handoff_dir, "significant_events.csv"),
+          row.names = FALSE)
+```
+
+# 3. PSI matrix hand-off
+
+PSI of every covered event per library (before libraries, then after).
+
+```{r build_psi_matrix}
+build_psi_matrix <- function(events, before_ids, after_ids) {
+  parse_psi_block <- function(column, n_libraries) {
+    do.call(rbind, lapply(events[[column]], function(psi_string) {
+      psi_values <- suppressWarnings(as.numeric(strsplit(psi_string, ",")[[1]]))
+      psi_values[psi_values == -1] <- NA_real_
+      if (length(psi_values) == n_libraries) psi_values else rep(NA_real_, n_libraries)
+    }))
+  }
+  psi_values <- cbind(parse_psi_block("IncLevel1", length(before_ids)),
+                      parse_psi_block("IncLevel2", length(after_ids)))
+  colnames(psi_values) <- c(before_ids, after_ids)
+  rownames(psi_values) <- paste0(events$event_type, "_", events$ID)
+  psi_values
+}
+
+psi_matrix <- build_psi_matrix(covered_events, samples_before, samples_after)
+
+psi_event_meta <- bind_rows(lapply(event_types, function(event_type) {
+  events          <- covered_events[covered_events$event_type == event_type, ]
+  coordinate_cols <- grep("Start|End|ES$|EE$", names(rmats_by_type[[event_type]]),
+                          value = TRUE)
+  data.frame(
+    event_id      = paste0(event_type, "_", events$ID),
+    event_type    = event_type,
+    rmats_ID      = events$ID,
+    gene          = events$geneSymbol,
+    GeneID        = events$GeneID,
+    chr           = events$chr,
+    strand        = events$strand,
+    coordinates   = do.call(paste, c(lapply(coordinate_cols, function(column) events[[column]]),
+                                     sep = ":")),
+    coord_cols    = paste(coordinate_cols, collapse = ":"),
+    mean_JC_reads = round(events$avg_reads, 2),
+    dPSI_before_minus_after = events$IncLevelDifference,
+    PValue        = events$PValue,
+    FDR           = events$FDR,
+    stringsAsFactors = FALSE)
+}))
+
+fwrite(as.data.table(psi_matrix, keep.rownames = "event_id"),
+       file.path(handoff_dir, "psi_matrix_covered.csv.gz"))
+write.csv(psi_event_meta, file.path(handoff_dir, "psi_event_meta.csv"), row.names = FALSE)
+```
+
+# 4. Pathway over-representation (Supplementary Figure 2)
+
+Over-representation of all DASE genes (direction pooled, since a dPSI sign does not
+imply gain or loss of function) against a background of all genes with a covered
+event that has an FDR. Every term is kept (`pvalueCutoff = 1`).
+
+```{r run_ora}
+ora_foreground_symbols <- unique(significant_events$geneSymbol)
+ora_foreground_symbols <- ora_foreground_symbols[
+  !is.na(ora_foreground_symbols) & ora_foreground_symbols != "."]
+
+ora_background_symbols <- covered_events %>%
+  filter(!is.na(geneSymbol), geneSymbol != ".", !is.na(FDR)) %>%
+  pull(geneSymbol) %>% unique()
+
+foreground_entrez <- suppressMessages(
+  bitr(ora_foreground_symbols, "SYMBOL", "ENTREZID", org.Hs.eg.db))$ENTREZID
+background_entrez <- suppressMessages(
+  bitr(ora_background_symbols, "SYMBOL", "ENTREZID", org.Hs.eg.db))$ENTREZID
+
+hallmark_term_to_gene <- read.delim(hallmark_file, colClasses = "character",
+                                    na.strings = character(0))
+
+reactome_ora <- enrichPathway(
+  gene = foreground_entrez, universe = background_entrez, organism = "human",
+  pAdjustMethod = "BH", pvalueCutoff = 1, qvalueCutoff = 1,
+  minGSSize = min_gene_set_size, maxGSSize = max_gene_set_size, readable = TRUE)
+
+go_ora <- lapply(c(BP = "BP", MF = "MF", CC = "CC"), function(ontology) {
+  go_result <- enrichGO(
+    gene = ora_foreground_symbols, universe = ora_background_symbols,
+    OrgDb = org.Hs.eg.db, keyType = "SYMBOL", ont = ontology,
+    pAdjustMethod = "BH", pvalueCutoff = 1, qvalueCutoff = 1,
+    minGSSize = min_gene_set_size, maxGSSize = max_gene_set_size)
+  clusterProfiler::simplify(go_result, by = "p.adjust", cutoff = go_simplify_cutoff,
+                            measure = "Wang", select_fun = min)
+})
+
+hallmark_ora <- enricher(
+  gene = ora_foreground_symbols, universe = ora_background_symbols,
+  TERM2GENE = hallmark_term_to_gene, pAdjustMethod = "BH",
+  pvalueCutoff = 1, qvalueCutoff = 1,
+  minGSSize = min_gene_set_size, maxGSSize = max_gene_set_size)
+
+## One table per database, in the order of Supplementary Figure 2A-E. GeneRatio
+## ("k/n") is split into a numeric column for the dot plots.
+ora_results <- lapply(
+  list(GO_BP = go_ora$BP, GO_MF = go_ora$MF, GO_CC = go_ora$CC,
+       Reactome = reactome_ora, Hallmark = hallmark_ora),
+  function(ora_object) {
+    ora_table <- as.data.frame(ora_object)
+    ora_table$GeneRatio_numeric <- sapply(ora_table$GeneRatio, function(gene_ratio) {
+      ratio_parts <- as.numeric(strsplit(gene_ratio, "/")[[1]])
+      ratio_parts[1] / ratio_parts[2]
+    })
+    ora_table
+  })
+```
+
+# 5. Protein domains gained and lost (Figure 2C, Supplementary Figure 3)
+
+Domain calls come from `SpliceImpactR::get_domains()` from 0_Input.Rmd.
+
+```{r load_domain_inputs}
+domain_hits      <- as.data.table(readRDS(domain_hits_file))
+protein_features <- readRDS(domain_features_file)
+```
+
+Labelling Gene3D and Pfam features with InterPro features:
+
+```{r label_domains}
+domain_features <- as.data.table(protein_features)[
+  !is.na(start) & !is.na(stop) & database %chin% c("interpro", "gene3d", "pfam"),
+  .(ensembl_transcript_id, database, feature_id, clean_name, start, stop)]
+interpro_features  <- domain_features[database == "interpro"]
+signature_features <- domain_features[database != "interpro"]
+
+setkey(interpro_features, ensembl_transcript_id, start, stop)
+feature_overlaps <- foverlaps(signature_features, interpro_features,
+                              by.x = c("ensembl_transcript_id", "start", "stop"),
+                              type = "any", nomatch = 0L)
+feature_overlaps[, `:=`(overlap_length   = pmin(stop, i.stop) - pmax(start, i.start) + 1,
+                        signature_length = i.stop - i.start + 1)]
+feature_overlaps <- feature_overlaps[
+  overlap_length >= domain_name_min_overlap * signature_length]
+domain_label_lookup <- feature_overlaps[
+  , .N, by = .(database = i.database, feature_id = i.feature_id, interpro_name = clean_name)][
+  order(-N)][, .SD[1L], by = .(database, feature_id)][
+  , .(database, feature_id, interpro_name)]
+
+## A domain token is "database;identifier"; InterPro tokens carry their own name.
+## The locals are deliberately NOT called `database` / `feature_id`: data.table
+## evaluates the `i` expression of x[i] in the scope of x's own columns, so a
+## local sharing a lookup column's name is shadowed by that column and the join
+## silently returns the whole table instead of one row per token.
+label_domain <- function(token) {
+  token_database   <- sub(";.*$", "", token)
+  token_identifier <- sub("^[^;]+;", "", token)
+  matched_name <- domain_label_lookup[
+    data.table(database = token_database, feature_id = token_identifier),
+    on = .(database, feature_id), interpro_name]
+  fifelse(token_database != "interpro" & !is.na(matched_name),
+          paste0(token_identifier, " (", matched_name, ")"), token_identifier)
+}
+```
+
+```{r classify_domains}
+split_domain_string <- function(domain_string) {
+  domain_string <- unlist(domain_string)
+  if (!length(domain_string) || is.na(domain_string)) character() else
+    setdiff(unlist(strsplit(domain_string, "|", fixed = TRUE)), "")
+}
+
+domain_cells <- rbindlist(lapply(seq_len(nrow(domain_hits)), function(row_index) {
+  event_row <- domain_hits[row_index]
+  all_domains <- union(split_domain_string(event_row$domains_protein_case),
+                       split_domain_string(event_row$domains_protein_control))
+  all_domains <- all_domains[sub(";.*$", "", all_domains) %chin% feature_databases_structural]
+  if (!length(all_domains)) return(NULL)
+  case_only_domains    <- unlist(event_row$case_only_domains_list)
+  control_only_domains <- unlist(event_row$control_only_domains_list)
+  data.table(
+    event_id = event_row$our_event_id, geneSymbol = event_row$geneSymbol,
+    event_type = event_row$event_type, dPSI = event_row$dPSI, domain = all_domains,
+    direction = fifelse(
+      all_domains %chin% case_only_domains,
+      fifelse(event_row$dPSI < 0, "Gained", "Lost"),
+      fifelse(all_domains %chin% control_only_domains,
+              fifelse(event_row$dPSI < 0, "Lost", "Gained"), "Unchanged")))
+}))
+
+domain_cells[, `:=`(database    = sub(";.*$", "", domain),
+                    domain_name = label_domain(domain),
+                    event_label = paste0(geneSymbol, "\n", event_id))]
+```
+
+```{r summarise_domain_changes}
+domain_changed_cells <- domain_cells[direction != "Unchanged"]
+domain_changed_cells[, `:=`(
+  domain_name = factor(domain_name,
+                       levels = domain_changed_cells[, .N, by = domain_name][order(N), domain_name]),
+  event_label = factor(event_label,
+                       levels = domain_changed_cells[, .N, by = event_label][order(-N), event_label]))]
+
+domain_changes_per_event <- domain_changed_cells[
+  , .N, by = .(event_id, geneSymbol, event_type, dPSI, event_label, direction)]
+domain_changes_per_event[, signed_count := fifelse(direction == "Gained", N, -N)]
+event_order <- domain_changes_per_event[, .(total = sum(N)), by = event_label][
+  order(total), event_label]
+domain_changes_per_event[, event_label := factor(event_label, levels = event_order)]
+```
+
+# 6. Figures
+
+## Figure style
+
+```{r figure_style}
+colour_up      <- "#EF5703"   # higher inclusion after treatment / domain gained
+colour_down    <- "#3A9AB2"   # higher inclusion before treatment / domain lost
+colour_neutral <- "#999999"   # not significant
+colour_domain_direction <- c(Gained = colour_up, Lost = colour_down)
+
+colour_p_value_scale <- rev(as.character(
+  wesanderson::wes_palette("Zissou1Continuous", 100, type = "continuous")))
+
+shape_event_type <- c(SE = 16, A3SS = 17, A5SS = 15, MXE = 18, RI = 4)
+
+base_font_size         <- 12
+font_size_title        <- 14
+font_size_axis_title   <- 14
+font_size_axis_text    <- 12
+font_size_legend_title <- 12
+font_size_legend_text  <- 11
+font_size_strip_text   <- 11
+
+theme_set(theme_cowplot(font_size = base_font_size))
+
+## Boxed look of the volcano (Fig 2A); every other panel uses the cowplot look.
+theme_boxed_panel <- theme_bw(base_size = base_font_size) +
+  theme(axis.text    = element_text(size = font_size_axis_text),
+        axis.title   = element_text(size = font_size_axis_title, face = "bold"),
+        legend.title = element_text(size = font_size_legend_title),
+        legend.text  = element_text(size = font_size_legend_text))
+
+theme_clean_panel <- theme_cowplot(font_size = base_font_size) +
+  theme(axis.text    = element_text(size = font_size_axis_text),
+        axis.title   = element_text(size = font_size_axis_title),
+        plot.title   = element_text(size = font_size_title),
+        legend.title = element_text(size = font_size_legend_title),
+        legend.text  = element_text(size = font_size_legend_text),
+        strip.text   = element_text(size = font_size_strip_text))
+
+theme_transparent <- theme(
+  plot.background       = element_rect(fill = "transparent", colour = NA),
+  panel.background      = element_rect(fill = "transparent", colour = NA),
+  legend.background     = element_rect(fill = "transparent", colour = NA),
+  legend.box.background = element_rect(fill = "transparent", colour = NA),
+  legend.key            = element_rect(fill = "transparent", colour = NA))
+
+save_panel <- function(plot, panel_name, width, height) {
+  output_path <- file.path(figure_dir, paste0(panel_name, ".svg"))
+  ggsave(output_path, plot + theme_transparent, device = svglite::svglite,
+         width = width, height = height, bg = "transparent")
+}
+```
+
+## Figure 2A: splicing volcano
+
+```{r fig2a_volcano, fig.width = 7.5, fig.height = 4}
+label_min_abs_dpsi    <- 0.4    # label every DASE with |dPSI| above this
+label_nudge_x         <- 0.25   # push labels outward
+axis_limits_x         <- c(-1, 1)
+raster_dpi            <- 600    # resolution of the rasterised grey layer
+raster_device         <- "ragg_png"
+
+volcano_plot_data <- volcano_events %>%
+  mutate(dpsi_after_minus_before = -IncLevelDifference,
+         significance = factor(significance, levels = c("Not_Sig", "DOWN", "UP")))
+
+events_to_label <- volcano_plot_data %>%
+  filter(significance != "Not_Sig") %>%
+  mutate(event_label = ifelse(abs(dpsi_after_minus_before) > label_min_abs_dpsi,
+                              paste0(geneSymbol, " (", event_type, ")"), ""))
+
+plot_fig2a <- ggplot(volcano_plot_data, aes(dpsi_after_minus_before, neglog10_fdr)) +
+  ggrastr::rasterise(
+    geom_point(data = filter(volcano_plot_data, significance == "Not_Sig"),
+               aes(shape = event_type), colour = colour_neutral,
+               size = 0.8, alpha = 0.4),
+    dpi = raster_dpi, dev = raster_device) +
+  geom_point(data = filter(volcano_plot_data, significance != "Not_Sig"),
+             aes(colour = significance, shape = event_type), size = 2) +
+  scale_colour_manual(values = c(UP = colour_up, DOWN = colour_down), guide = "none") +
+  scale_shape_manual(values = shape_event_type, name = "Event type") +
+  guides(shape = guide_legend(override.aes = list(colour = "black", size = 2, alpha = 1))) +
+  geom_vline(xintercept = c(-psi_threshold, psi_threshold),
+             linetype = "dashed", colour = "grey40") +
+  geom_hline(yintercept = -log10(fdr_threshold), linetype = "dashed", colour = "grey40") +
+  geom_text_repel(data = events_to_label, aes(label = event_label),
+                  nudge_x = sign(events_to_label$dpsi_after_minus_before) * label_nudge_x,
+                  size = 3.5, box.padding = 0.5, force = 10, segment.size = 0.2,
+                  min.segment.length = 0, max.overlaps = Inf, seed = random_seed,
+                  max.time = Inf) +   # stop on the iteration cap, not the clock, so labels reproduce
+  scale_x_continuous(limits = axis_limits_x) +
+  labs(x = expression(Delta * "PSI (After" - "Before)"),
+       y = expression(-log[10] * "(FDR)")) +
+  theme_boxed_panel
+
+print(plot_fig2a)
+save_panel(plot_fig2a, "Fig2A", width = 7.5, height = 4)
+```
+
+## Figure 2B: DASEs per splice type
+
+```{r fig2b_barplot, fig.width = 4, fig.height = 4}
+bar_width <- 0.8
+
+event_types_with_dase <- event_types[event_types %in% significant_events$event_type]
+
+dase_counts_for_plot <- volcano_events %>%
+  filter(significance != "Not_Sig", event_type %in% event_types_with_dase) %>%
+  mutate(event_type   = factor(event_type, levels = event_types_with_dase),
+         significance = factor(significance, levels = c("DOWN", "UP"))) %>%
+  count(event_type, significance, .drop = FALSE)
+
+plot_fig2b <- ggplot(dase_counts_for_plot, aes(event_type, n, fill = significance)) +
+  geom_col(position = position_dodge(width = bar_width), width = bar_width) +
+  scale_fill_manual(values = c(UP = colour_up, DOWN = colour_down), guide = "none") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(x = "Splice type", y = "Frequency") +
+  theme_clean_panel +
+  theme(aspect.ratio = 1)
+
+print(plot_fig2b)
+save_panel(plot_fig2b, "Fig2B", width = 4, height = 4)
+```
+
+## Figure 2C: protein domains gained and lost per DASE
+
+```{r fig2c_domain_bar, fig.width = 5, fig.height = 5}
+size_event_axis_text <- font_size_axis_text - 2
+
+plot_fig2c <- ggplot(domain_changes_per_event, aes(signed_count, event_label, fill = direction)) +
+  geom_col(width = 0.8) +
+  geom_vline(xintercept = 0, colour = "grey30") +
+  scale_fill_manual(values = colour_domain_direction, guide = "none") +
+  labs(x = "Domain Shift After Treatment", y = NULL) +
+  theme_clean_panel +
+  theme(axis.text.y = element_text(size = size_event_axis_text))
+
+print(plot_fig2c)
+save_panel(plot_fig2c, "Fig2C", width = 5, height = 5)
+```
+
+## Supplementary Figure 2: pathway over-representation of the DASE genes
+
+```{r suppfig2_ora_dotplots, fig.width = 7, fig.height = 6}
+term_wrap_width  <- 45                        # characters per line
+size_term_text   <- font_size_axis_text - 2   # pathway names on y
+
+ora_panel_titles <- c(GO_BP = "GO Biological Process", GO_MF = "GO Molecular Function",
+                      GO_CC = "GO Cellular Component", Reactome = "Reactome",
+                      Hallmark = "MSigDB Hallmark")
+ora_panel_names <- setNames(paste0("SuppFig2", LETTERS[seq_along(ora_panel_titles)]),
+                            names(ora_panel_titles))
+
+for (database in names(ora_panel_names)) {
+  ora_table     <- ora_results[[database]]
+  nominal_terms <- filter(ora_table, pvalue < ora_nominal_p_cutoff)
+  ## a database with no nominal hit (Hallmark) shows its smallest-p terms instead
+  shown_terms   <- (if (nrow(nominal_terms) > 0) nominal_terms else ora_table) %>%
+    arrange(pvalue) %>%
+    slice_head(n = ora_terms_shown) %>%
+    mutate(Description = str_wrap(Description, term_wrap_width))
+
+  ora_plot <- ggplot(shown_terms, aes(GeneRatio_numeric, reorder(Description, -pvalue),
+                                      size = Count, colour = pvalue)) +
+    geom_point() +
+    scale_colour_gradientn(colours = colour_p_value_scale, name = "Nominal p",
+                           guide = guide_colourbar(raster = FALSE)) +
+    scale_size_continuous(range = c(3, 8), name = "Gene count") +
+    labs(x = "Gene ratio", y = NULL, title = ora_panel_titles[[database]]) +
+    theme_clean_panel +
+    theme(axis.text.y = element_text(size = size_term_text))
+
+  print(ora_plot)
+  save_panel(ora_plot, ora_panel_names[[database]], width = 7, height = 6)
+}
+```
+
+## Supplementary Figure 3: which domains each DASE changes
+
+```{r suppfig3_domain_grid, fig.width = 9, fig.height = 9}
+size_event_text  <- font_size_axis_text - 3   # DASE labels on x
+size_domain_text <- font_size_axis_text - 3   # domain names on y
+
+plot_suppfig3 <- ggplot(domain_changed_cells, aes(event_label, domain_name, fill = direction)) +
+  geom_tile(colour = "grey95", linewidth = 0.6) +
+  scale_x_discrete(labels = function(event_label) sub("\n", " ", event_label)) +
+  scale_fill_manual(values = colour_domain_direction, name = "In After") +
+  facet_grid(database ~ ., scales = "free_y", space = "free_y", switch = "y") +
+  labs(x = NULL, y = NULL) +
+  theme_clean_panel +
+  theme(axis.text.x       = element_text(size = size_event_text, angle = 45, hjust = 1),
+        axis.text.y       = element_text(size = size_domain_text),
+        strip.placement   = "outside",
+        strip.background  = element_rect(fill = "grey80", colour = NA),
+        strip.text.y.left = element_text(size = font_size_strip_text, angle = 0),
+        panel.grid.major  = element_line(colour = "grey93"))
+
+print(plot_suppfig3)
+save_panel(plot_suppfig3, "SuppFig3", width = 9, height = 9)
+```
+
+```{r session_info}
+sessionInfo()
+```

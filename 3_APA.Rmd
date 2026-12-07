@@ -1,0 +1,930 @@
+---
+title: "3. Alternative polyadenylation"
+subtitle: "3'UTR poly(A) site usage in PBMCs before vs after tuberculosis treatment"
+author: "Simon Tang"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+<!-- ==========================================================================
+     3_APA.Rmd — Results section 3: alternative polyadenylation (APA)
+
+     INPUTS
+       input/3_APA/
+         table_of_pairs.csv            APAtools proximal/distal pair counts
+         GRCh38_NoOverlap_full.gtf     poly(A) site coordinates
+         miR_Family_Info.txt           TargetScan 8.0 miRNA families
+         mirblood_pbmc_miRNAs.txt      PBMC-expressed miRNAs (miR-Blood)
+         Homo_sapiens_TarBase-v9.tsv.gz  TarBase v9 miRNA target sites
+         POSTAR2_sites/<RBP>.sites.tsv.gz  CLIP sites of 34 RBPs (POSTAR2)
+       input/1_DGE/
+         features.csv                  sample sheet; uses sample, time,
+                                       patient_id
+         msigdb_2026.1_hallmark.tsv    MSigDB 2026.1 Hallmark gene sets
+       output/1_DGE/
+         deseq_results.csv             DESeq2 results, After vs Before
+
+     OUTPUTS
+       output/3_APA/apa_test_results.csv         every tested pair
+       output/3_APA/apa_significant_events.csv   significant pairs
+       output/3_APA/pud_matrix.csv               per-library PUD of each pair
+       output/3_APA/dapa_regions.csv             differential 3'UTR regions
+       output/tables/Table_S3_miRNA_sites.xlsx   Supplementary Table S3
+       output/tables/Table_S4_RBP_sites.xlsx     Supplementary Table S4
+       output/figures/Fig3A.svg, Fig3B.svg, Fig3C.svg   Figure 3 panels
+       output/figures/SuppFig4A.svg ... SuppFig4E.svg   Supplementary Figure 4 panels
+     ========================================================================== -->
+
+```{r knitr_options, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# 0. Setup
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(glmmTMB)
+  library(GenomicRanges)
+  library(Biostrings)
+  library(clusterProfiler)
+  library(ReactomePA)
+  library(org.Hs.eg.db)
+  library(ggrepel)
+  library(cowplot)
+  library(svglite)
+  library(writexl)
+  library(tidyverse)
+})
+```
+
+All paths are relative to the repo root.
+
+```{r paths}
+input_dir   <- file.path("input", "3_APA")
+handoff_dir <- file.path("output", "3_APA")    # read by later sections
+figure_dir  <- file.path("output", "figures")
+table_dir   <- file.path("output", "tables")
+for (output_folder in c(handoff_dir, figure_dir, table_dir))
+  dir.create(output_folder, recursive = TRUE, showWarnings = FALSE)
+
+pair_counts_file  <- file.path(input_dir, "table_of_pairs.csv")
+pas_gtf_file      <- file.path(input_dir, "GRCh38_NoOverlap_full.gtf")
+targetscan_file   <- file.path(input_dir, "miR_Family_Info.txt")
+mirblood_file     <- file.path(input_dir, "mirblood_pbmc_miRNAs.txt")
+tarbase_file      <- file.path(input_dir, "Homo_sapiens_TarBase-v9.tsv.gz")
+postar_sites_dir  <- file.path(input_dir, "POSTAR2_sites")
+sample_sheet_file <- file.path("input", "1_DGE", "features.csv")
+hallmark_file     <- file.path("input", "1_DGE", "msigdb_2026.1_hallmark.tsv")
+dge_results_file  <- file.path("output", "1_DGE", "deseq_results.csv")
+```
+
+Every analysis parameter is set here.
+
+```{r parameters}
+random_seed <- 12345
+set.seed(random_seed)
+
+## Timepoints, as coded in the `time` column of the sample sheet.
+timepoint_before <- "before"
+timepoint_after  <- "after"
+
+## Differential APA test
+fdr_threshold              <- 0.05  # BH FDR
+dpud_threshold             <- 0.10  # minimum |dPUD|
+min_pair_coverage          <- 10    # mean proximal + distal reads per library
+min_covered_per_timepoint  <- 3     # libraries with >= 1 read per timepoint
+dispersion_trend_span      <- 0.4   # loess span to define shape of trend
+dispersion_outlier_sd      <- 2     # robust SDs below the trend
+filter_quantiles           <- seq(0, 0.6, by = 0.05)  # DESeq2-style independent-filter cut-offs
+n_cores                    <- 10
+
+## Gene set enrichment
+gsea_min_set_size  <- 10
+gsea_max_set_size  <- 500
+go_simplify_cutoff <- 0.7
+nominal_p_cutoff   <- 0.05
+```
+
+# 1. Input data
+
+```{r load_inputs}
+pair_counts <- read.csv(pair_counts_file, check.names = FALSE)
+pair_counts$pair_id <- paste0(pair_counts$proximal_id, "|", pair_counts$distal_id)
+
+sample_sheet <- read.csv(sample_sheet_file)
+
+library_pattern <- "^([0-9]+[AB])_prox$"
+proximal_columns <- grep(library_pattern, colnames(pair_counts), value = TRUE)
+library_samples  <- sub(library_pattern, "\\1", proximal_columns)
+distal_columns   <- sub("_prox$", "_dist", proximal_columns)
+
+libraries <- data.frame(
+  proximal_column = proximal_columns,
+  distal_column   = distal_columns,
+  sample          = library_samples,
+  time            = factor(sample_sheet$time[match(library_samples, sample_sheet$sample)],
+                           levels = c(timepoint_before, timepoint_after)),
+  patient_id      = factor(sample_sheet$patient_id[match(library_samples, sample_sheet$sample)]))
+```
+
+# 2. Differential poly(A) site usage (Figure 3A)
+
+PUD = proximal reads / (proximal + distal reads)
+dPUD = PUD(after) - PUD(before).
+
+```{r prepare_pair_counts}
+## Integer trials for the beta-binomial
+proximal_counts <- as.matrix(pair_counts[, libraries$proximal_column])
+distal_counts   <- as.matrix(pair_counts[, libraries$distal_column])
+storage.mode(proximal_counts) <- storage.mode(distal_counts) <- "double"
+trials    <- round(proximal_counts + distal_counts)
+successes <- round(proximal_counts)
+trials[trials < 0] <- 0
+successes[successes < 0] <- 0
+successes[successes > trials] <- trials[successes > trials]
+
+is_before <- libraries$time == timepoint_before
+is_after  <- libraries$time == timepoint_after
+covered_before <- rowSums(trials[, is_before, drop = FALSE] >= 1)
+covered_after  <- rowSums(trials[, is_after,  drop = FALSE] >= 1)
+mean_total_reads_all <- rowMeans(trials)
+is_tested <- covered_before >= min_covered_per_timepoint &
+             covered_after  >= min_covered_per_timepoint &
+             mean_total_reads_all >= min_pair_coverage
+
+trials    <- trials[is_tested, , drop = FALSE]
+successes <- successes[is_tested, , drop = FALSE]
+pair_annotation <- pair_counts[is_tested, c("gene", "proximal_id", "distal_id")]
+mean_total_reads <- mean_total_reads_all[is_tested]
+n_pairs <- nrow(trials)
+
+## Model-free dPUD (after - before)
+pud_per_library <- successes / trials
+pud_per_library[!is.finite(pud_per_library)] <- NA
+model_free_dpud <- rowMeans(pud_per_library[, is_after, drop = FALSE], na.rm = TRUE) -
+                   rowMeans(pud_per_library[, is_before, drop = FALSE], na.rm = TRUE)
+
+## Libraries and paired patients used per pair
+n_libraries_used <- rowSums(trials > 0)
+libraries_per_patient <- t(apply(trials > 0, 1, function(has_reads)
+  tabulate(as.integer(libraries$patient_id)[has_reads], nbins = nlevels(libraries$patient_id))))
+n_patients_paired <- rowSums(libraries_per_patient == 2)
+```
+
+```{r fit_free_dispersion}
+## Pass 1: free dispersion for every pair.
+fit_free_dispersion <- function(pair_index) {
+  pair_data <- data.frame(y = successes[pair_index, ],
+                          ds = trials[pair_index, ] - successes[pair_index, ],
+                          condition = libraries$time, block = libraries$patient_id)
+  pair_data <- pair_data[trials[pair_index, ] > 0, , drop = FALSE]
+  fit <- try(suppressWarnings(glmmTMB(cbind(y, ds) ~ condition + (1 | block),
+                                      family = betabinomial, data = pair_data)),
+             silent = TRUE)
+  if (inherits(fit, "try-error"))
+    return(c(log_sigma = NA, se = NA, pos_def_hessian = 0))
+  covariance <- fit$sdr$cov.fixed
+  dispersion_index <- which(colnames(covariance) == "betadisp")
+  se <- if (length(dispersion_index) == 1 && is.finite(covariance[dispersion_index, dispersion_index]) &&
+            covariance[dispersion_index, dispersion_index] > 0)
+    sqrt(covariance[dispersion_index, dispersion_index]) else NA
+  c(log_sigma = log(sigma(fit)), se = se,
+    pos_def_hessian = as.numeric(isTRUE(fit$sdr$pdHess)))
+}
+
+free_fits <- do.call(rbind, parallel::mclapply(seq_len(n_pairs), fit_free_dispersion,
+                                               mc.cores = n_cores))
+
+log_sigma_free  <- free_fits[, "log_sigma"]
+log_sigma_se    <- free_fits[, "se"]
+hessian_ok      <- free_fits[, "pos_def_hessian"] == 1
+```
+
+```{r shrink_dispersion}
+## Pass 2: shrink log(dispersion) toward a coverage trend
+log_mean_total_reads <- log(mean_total_reads)
+
+is_well_fitted <- is.finite(log_sigma_free) & is.finite(log_mean_total_reads) &
+                  hessian_ok & is.finite(log_sigma_se)
+trend_fit <- loess(log_sigma ~ log_reads,
+                   data = data.frame(log_sigma = log_sigma_free[is_well_fitted],
+                                     log_reads = log_mean_total_reads[is_well_fitted]),
+                   span = dispersion_trend_span, degree = 1, family = "symmetric")
+trend_range <- range(log_mean_total_reads[is_well_fitted])
+dispersion_trend <- predict(trend_fit, newdata = data.frame(
+  log_reads = pmin(pmax(log_mean_total_reads, trend_range[1]), trend_range[2])))
+dispersion_trend[!is.finite(dispersion_trend)] <- median(log_sigma_free[is_well_fitted], na.rm = TRUE)
+dispersion_residual <- log_sigma_free - dispersion_trend
+
+## Prior width
+typical_sampling_variance <- median(log_sigma_se[is_well_fitted]^2, na.rm = TRUE)
+prior_variance <- max(mad(dispersion_residual[is_well_fitted], na.rm = TRUE)^2 -
+                        typical_sampling_variance, 0.01)
+
+## Pairs far below the trend keep their own estimate
+residual_sd <- sqrt(prior_variance +
+                    ifelse(is.finite(log_sigma_se), log_sigma_se^2, typical_sampling_variance))
+is_dispersion_outlier <- is.finite(dispersion_residual) &
+                         dispersion_residual < -dispersion_outlier_sd * residual_sd
+
+## Normal-normal update on the log scale
+weight_own   <- ifelse(is.finite(log_sigma_se) & log_sigma_se > 0 & hessian_ok,
+                       1 / log_sigma_se^2, 0)
+weight_trend <- 1 / prior_variance
+log_sigma_shrunk <- (ifelse(is.finite(log_sigma_free), log_sigma_free, 0) * weight_own +
+                     dispersion_trend * weight_trend) / (weight_own + weight_trend)
+log_sigma_shrunk[is_dispersion_outlier] <- log_sigma_free[is_dispersion_outlier]
+log_sigma_shrunk[!is.finite(log_sigma_shrunk)] <- dispersion_trend[!is.finite(log_sigma_shrunk)]
+```
+
+```{r test_treatment}
+## Pass 3: likelihood-ratio test with the dispersion fixed
+fit_fixed_dispersion <- function(pair_index) {
+  failed <- c(coef = NA, pval = NA, converged = 0)
+  if (!is.finite(log_sigma_shrunk[pair_index])) return(failed)
+  pair_data <- data.frame(y = successes[pair_index, ],
+                          ds = trials[pair_index, ] - successes[pair_index, ],
+                          condition = libraries$time, block = libraries$patient_id)
+  pair_data <- pair_data[trials[pair_index, ] > 0, , drop = FALSE]
+  fixed_dispersion <- list(start = list(betadisp = log_sigma_shrunk[pair_index]),
+                           map   = list(betadisp = factor(NA)))
+  fit_full <- try(suppressWarnings(do.call(glmmTMB, c(
+    list(cbind(y, ds) ~ condition + (1 | block), family = betabinomial, data = pair_data),
+    fixed_dispersion))), silent = TRUE)
+  fit_null <- try(suppressWarnings(do.call(glmmTMB, c(
+    list(cbind(y, ds) ~ 1 + (1 | block), family = betabinomial, data = pair_data),
+    fixed_dispersion))), silent = TRUE)
+  if (inherits(fit_full, "try-error") || inherits(fit_null, "try-error")) return(failed)
+  loglik_full <- as.numeric(logLik(fit_full))
+  loglik_null <- as.numeric(logLik(fit_null))
+  if (!is.finite(loglik_full) || !is.finite(loglik_null)) return(failed)
+  coefficients <- fixef(fit_full)$cond
+  c(coef = unname(coefficients[length(coefficients)]),
+    pval = pchisq(max(0, 2 * (loglik_full - loglik_null)), df = 1, lower.tail = FALSE),
+    converged = 1)
+}
+
+fixed_fits <- do.call(rbind, parallel::mclapply(seq_len(n_pairs), fit_fixed_dispersion,
+                                                mc.cores = n_cores))
+pvalue <- fixed_fits[, "pval"]
+
+log2_odds_ratio <- fixed_fits[, "coef"] / log(2)
+baseline_pud <- rowSums(successes[, is_before, drop = FALSE]) /
+                pmax(1, rowSums(trials[, is_before, drop = FALSE]))
+```
+
+```{r adjust_and_call}
+rejections_per_cutoff <- vapply(filter_quantiles, function(quantile_level) {
+  cutoff   <- quantile(mean_total_reads, quantile_level, na.rm = TRUE)
+  selected <- mean_total_reads >= cutoff & is.finite(pvalue)
+  if (!any(selected)) return(0L)
+  sum(p.adjust(pvalue[selected], "BH") < fdr_threshold, na.rm = TRUE)
+}, integer(1))
+chosen_quantile <- filter_quantiles[which.max(rejections_per_cutoff)]
+chosen_cutoff   <- quantile(mean_total_reads, chosen_quantile, na.rm = TRUE)
+passes_filter   <- mean_total_reads >= chosen_cutoff & is.finite(pvalue)
+fdr <- rep(NA_real_, n_pairs)
+fdr[passes_filter] <- p.adjust(pvalue[passes_filter], "BH")
+
+shift <- ifelse(is.na(fdr) | fdr >= fdr_threshold | !is.finite(model_free_dpud) |
+                  abs(model_free_dpud) <= dpud_threshold, "NS",
+                ifelse(model_free_dpud > 0, "Significant proximal shift",
+                                            "Significant distal shift"))
+
+apa_results <- cbind(
+  pair_annotation,
+  bbeb_pval          = pvalue,
+  bbeb_FDR           = fdr,
+  bbeb_coef          = fixed_fits[, "coef"],
+  bbeb_log2OR        = log2_odds_ratio,
+  bbeb_dPUD          = model_free_dpud,
+  bbeb_base_pud      = baseline_pud,
+  bbeb_base_mean     = mean_total_reads,
+  bbeb_n_obs_used    = n_libraries_used,
+  bbeb_n_pat_paired  = n_patients_paired,
+  bbeb_disp_mle      = exp(log_sigma_free),
+  bbeb_disp_trend    = exp(dispersion_trend),
+  bbeb_disp_map      = exp(log_sigma_shrunk),
+  bbeb_disp_se_log   = log_sigma_se,
+  bbeb_disp_outlier  = is_dispersion_outlier,
+  bbeb_converged     = fixed_fits[, "converged"] == 1,
+  bbeb_shift         = shift) %>%
+  mutate(pair_id   = paste0(proximal_id, "|", distal_id),
+         dPUD      = bbeb_dPUD,
+         direction = case_when(
+           bbeb_shift == "Significant proximal shift" ~ "Proximal shift",
+           bbeb_shift == "Significant distal shift"   ~ "Distal shift",
+           TRUE                                       ~ "Non-Significant"))
+
+significant_events <- filter(apa_results, direction != "Non-Significant")
+```
+
+Hand-off files for the later sections:
+
+```{r write_apa_handoffs}
+write.csv(apa_results, file.path(handoff_dir, "apa_test_results.csv"), row.names = FALSE)
+write.csv(significant_events, file.path(handoff_dir, "apa_significant_events.csv"),
+          row.names = FALSE)
+
+pud_matrix <- as.matrix(pair_counts[, libraries$proximal_column]) /
+  (as.matrix(pair_counts[, libraries$proximal_column]) +
+     as.matrix(pair_counts[, libraries$distal_column]) + 1e-9)
+colnames(pud_matrix) <- libraries$sample
+write.csv(data.frame(pair_id = pair_counts$pair_id, gene = pair_counts$gene,
+                     pud_matrix, check.names = FALSE),
+          file.path(handoff_dir, "pud_matrix.csv"), row.names = FALSE)
+```
+
+# 3. Gene set enrichment (Supplementary Figure 4)
+
+Genes are ranked by `sign(dPUD) * -log10(FDR)`, one pair per gene (smallest FDR).
+
+```{r run_gsea}
+ranked_genes <- apa_results %>%
+  filter(!is.na(gene), !is.na(dPUD), !is.na(bbeb_FDR)) %>%
+  group_by(gene) %>%
+  slice_min(bbeb_FDR, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  mutate(score = sign(dPUD) * -log10(bbeb_FDR + 1e-300)) %>%
+  filter(is.finite(score)) %>%
+  arrange(desc(score))
+gsea_ranking_symbol <- setNames(ranked_genes$score, ranked_genes$gene)
+gsea_ranking_symbol <- gsea_ranking_symbol[!duplicated(names(gsea_ranking_symbol))]
+
+## Reactome is keyed by Entrez id:
+symbol_to_entrez <- bitr(names(gsea_ranking_symbol), "SYMBOL", "ENTREZID", org.Hs.eg.db)
+gsea_ranking_entrez <- gsea_ranking_symbol[symbol_to_entrez$SYMBOL]
+names(gsea_ranking_entrez) <- symbol_to_entrez$ENTREZID
+gsea_ranking_entrez <- sort(gsea_ranking_entrez[!duplicated(names(gsea_ranking_entrez))],
+                            decreasing = TRUE)
+
+hallmark_term_to_gene <- read.delim(hallmark_file, colClasses = "character",
+                                    na.strings = character(0))
+
+run_go_gsea <- function(ontology) {
+  go_result <- gseGO(gsea_ranking_symbol, OrgDb = org.Hs.eg.db, keyType = "SYMBOL",
+                     ont = ontology, pAdjustMethod = "BH", pvalueCutoff = 1,
+                     minGSSize = gsea_min_set_size, maxGSSize = gsea_max_set_size,
+                     verbose = FALSE, seed = TRUE)
+  clusterProfiler::simplify(go_result, cutoff = go_simplify_cutoff, by = "p.adjust",
+                            measure = "Wang")
+}
+
+gsea_results <- list(
+  GO_BP = run_go_gsea("BP"),
+  GO_MF = run_go_gsea("MF"),
+  GO_CC = run_go_gsea("CC"),
+  Reactome = gsePathway(gsea_ranking_entrez, organism = "human", pAdjustMethod = "BH",
+                        pvalueCutoff = 1, minGSSize = gsea_min_set_size,
+                        maxGSSize = gsea_max_set_size, verbose = FALSE, seed = TRUE),
+  Hallmark = GSEA(gsea_ranking_symbol, TERM2GENE = hallmark_term_to_gene,
+                  pAdjustMethod = "BH", pvalueCutoff = 1, minGSSize = gsea_min_set_size,
+                  maxGSSize = gsea_max_set_size, verbose = FALSE, seed = TRUE))
+gsea_tables <- lapply(gsea_results, as.data.frame)
+```
+
+# 4. Differential 3'UTR regions
+
+Differential region = the 3'UTR stretch between the proximal and distal site of each significant pair.
+
+```{r build_regions}
+poly_a_sites <- as.data.frame(rtracklayer::import(pas_gtf_file))
+poly_a_ranges <- setNames(
+  GRanges(poly_a_sites$seqnames, IRanges(poly_a_sites$start, poly_a_sites$end), poly_a_sites$strand),
+  poly_a_sites$uniqueID)
+
+build_region <- function(event) {
+  proximal_site <- poly_a_ranges[names(poly_a_ranges) == event$proximal_id]
+  distal_site   <- poly_a_ranges[names(poly_a_ranges) == event$distal_id]
+  if (length(proximal_site) == 0 || length(distal_site) == 0) return(NULL)
+  if (as.character(seqnames(proximal_site))[1] != as.character(seqnames(distal_site))[1])
+    return(NULL)
+  strand_of_gene <- as.character(strand(proximal_site))[1]
+  if (strand_of_gene == "+") {
+    region_start <- max(end(proximal_site)); region_end <- max(end(distal_site))
+  } else {
+    region_start <- min(start(distal_site)); region_end <- min(start(proximal_site))
+  }
+  if (region_start >= region_end || (region_end - region_start) < 10) return(NULL)
+  region <- GRanges(as.character(seqnames(proximal_site))[1],
+                    IRanges(region_start, region_end), strand_of_gene)
+  region$gene      <- as.character(event$gene)
+  region$pair_id   <- as.character(event$pair_id)
+  region$direction <- as.character(event$direction)
+  region
+}
+
+differential_regions <- do.call(c, Filter(Negate(is.null), lapply(
+  seq_len(nrow(significant_events)), function(i) build_region(significant_events[i, ]))))
+
+## Use UCSC chromosome names and keep only contigs in hg38
+region_seqlevels <- seqlevels(differential_regions)
+region_seqlevels[!grepl("^chr", region_seqlevels)] <-
+  paste0("chr", region_seqlevels[!grepl("^chr", region_seqlevels)])
+seqlevels(differential_regions) <- region_seqlevels
+hg38 <- BSgenome.Hsapiens.UCSC.hg38::BSgenome.Hsapiens.UCSC.hg38
+differential_regions <- differential_regions[
+  as.character(seqnames(differential_regions)) %in% seqlevels(hg38)]
+
+differential_regions$region <- differential_regions$gene
+for (gene_with_two_pairs in unique(differential_regions$gene[duplicated(differential_regions$gene)])) {
+  gene_regions <- which(differential_regions$gene == gene_with_two_pairs)
+  differential_regions$region[gene_regions] <- paste0(
+    gene_with_two_pairs,
+    ifelse(width(differential_regions[gene_regions]) == min(width(differential_regions[gene_regions])),
+           "_short", "_long"))
+}
+names(differential_regions) <- differential_regions$region
+
+lost_regions   <- differential_regions[differential_regions$direction == "Proximal shift"]
+gained_regions <- differential_regions[differential_regions$direction == "Distal shift"]
+lost_sequences   <- setNames(Biostrings::getSeq(hg38, lost_regions),   lost_regions$region)
+gained_sequences <- setNames(Biostrings::getSeq(hg38, gained_regions), gained_regions$region)
+
+region_annotation <- as.data.frame(c(lost_regions, gained_regions)) %>%
+  transmute(UTR_region = region,
+            UTR_region_coordinates = sprintf("%s:%d-%d:%s", seqnames, start, end, strand),
+            UTR_region_width_nt = width,
+            gene, pair_id,
+            region_fate = ifelse(direction == "Proximal shift",
+                                 "Lost (proximal shift, shorter 3'UTR after Rx)",
+                                 "Gained (distal shift, longer 3'UTR after Rx)"),
+            sign = ifelse(direction == "Proximal shift", -1L, 1L)) %>%
+  left_join(significant_events %>% dplyr::select(pair_id, dPUD, bbeb_FDR), by = "pair_id") %>%
+  mutate(dPUD = round(dPUD, 3), APA_FDR = signif(bbeb_FDR, 3)) %>%
+  dplyr::select(-bbeb_FDR)
+
+write.csv(region_annotation, file.path(handoff_dir, "dapa_regions.csv"), row.names = FALSE)
+```
+
+# 5. miRNA target sites (Supplementary Table S3, Figure 3B)
+
+Sources are joined on the seed sequence.
+
+```{r mirna_sites}
+targetscan_table <- read.delim(targetscan_file, stringsAsFactors = FALSE)
+targetscan_human <- filter(targetscan_table, Species.ID == 9606)
+mirna_seed_by_name <- setNames(targetscan_human$Seed.m8, targetscan_human$MiRBase.ID)
+without_arm <- function(mirna_names) sub("-(3p|5p)$", "", mirna_names)
+
+## Seed of each miRNA name: exact match, then without its arm
+lookup_mirna_seeds <- function(mirna_names) {
+  exact_seed   <- mirna_seed_by_name[mirna_names]
+  dearmed_seed <- mirna_seed_by_name[without_arm(mirna_names)]
+  unname(ifelse(is.na(exact_seed), dearmed_seed, exact_seed))
+}
+
+## Conserved families and their site patterns (Bartel 2009):
+##   8mer = revcomp(seed nt 2-8) + A; 7mer-m8 = revcomp(seed nt 2-8);
+##   7mer-1a = revcomp(seed nt 2-7) + A
+mirna_families <- targetscan_human %>%
+  filter(Family.Conservation. >= 1) %>%
+  distinct(miR.family, Seed.m8)
+site_patterns <- t(vapply(mirna_families$Seed.m8, function(seed_rna) {
+  seed_dna   <- chartr("U", "T", seed_rna)
+  site_7mer_m8 <- as.character(reverseComplement(DNAString(seed_dna)))
+  site_6mer  <- as.character(reverseComplement(DNAString(substr(seed_dna, 1, 6))))
+  c(site_8mer = paste0(site_7mer_m8, "A"), site_7mer_m8 = site_7mer_m8,
+    site_7mer_1a = paste0(site_6mer, "A"))
+}, character(3)))
+mirna_families <- cbind(mirna_families, site_patterns)
+rownames(mirna_families) <- NULL
+
+## Hierarchical count: 7mer matches inside an 8mer are not counted again
+count_family_sites <- function(sequences, site_8mer, site_7mer_m8, site_7mer_1a) {
+  matches_8mer  <- vmatchPattern(site_8mer,    sequences, fixed = TRUE)
+  matches_7m8   <- vmatchPattern(site_7mer_m8, sequences, fixed = TRUE)
+  matches_7mer1a <- vmatchPattern(site_7mer_1a, sequences, fixed = TRUE)
+  vapply(seq_along(sequences), function(i) {
+    starts_8mer <- start(matches_8mer[[i]])
+    starts_7m8  <- setdiff(start(matches_7m8[[i]]), starts_8mer)
+    starts_1a   <- setdiff(start(matches_7mer1a[[i]]),
+                           union(starts_8mer + 1L, start(matches_7m8[[i]])))
+    length(starts_8mer) + length(starts_7m8) + length(starts_1a)
+  }, integer(1))
+}
+scan_mirna_sites <- function(sequences) {
+  counts <- vapply(seq_len(nrow(mirna_families)), function(j)
+    count_family_sites(sequences, mirna_families$site_8mer[j], mirna_families$site_7mer_m8[j],
+                       mirna_families$site_7mer_1a[j]), integer(length(sequences)))
+  counts <- matrix(counts, nrow = length(sequences), ncol = nrow(mirna_families))
+  dimnames(counts) <- list(names(sequences), mirna_families$miR.family)
+  counts
+}
+mirna_site_counts <- rbind(scan_mirna_sites(lost_sequences), scan_mirna_sites(gained_sequences))
+
+## Validation 1: families expressed in blood
+blood_mirnas <- unique(trimws(readLines(mirblood_file, warn = FALSE)))
+blood_seeds  <- unique(na.omit(lookup_mirna_seeds(blood_mirnas)))
+mirna_families$expressed_in_blood <- mirna_families$Seed.m8 %in% blood_seeds
+
+## Validation 2: TarBase v9 sites overlapping the regions
+tarbase_table <- data.table::fread(tarbase_file, showProgress = FALSE)
+tarbase_table <- tarbase_table[species == "Homo sapiens" & !is.na(start) & !is.na(end) &
+                                 !is.na(chromosome) & chromosome != "NA" & end >= start]
+tarbase_sites <- GRanges(
+  ifelse(grepl("^chr", tarbase_table$chromosome), tarbase_table$chromosome,
+         paste0("chr", tarbase_table$chromosome)),
+  IRanges(as.integer(tarbase_table$start), as.integer(tarbase_table$end)),
+  strand = ifelse(tarbase_table$strand %in% c("+", "-"), tarbase_table$strand, "*"))
+tarbase_sites$mirna <- as.character(tarbase_table$mirna_name)
+tarbase_sites$seed  <- lookup_mirna_seeds(tarbase_sites$mirna)
+
+region_overlaps <- findOverlaps(tarbase_sites, differential_regions, ignore.strand = TRUE)
+tarbase_support <- tibble(
+  UTR_region    = differential_regions$region[S4Vectors::subjectHits(region_overlaps)],
+  seed          = tarbase_sites$seed[S4Vectors::queryHits(region_overlaps)],
+  tarbase_mirna = tarbase_sites$mirna[S4Vectors::queryHits(region_overlaps)]) %>%
+  filter(!is.na(seed)) %>%
+  inner_join(mirna_families %>% dplyr::select(miRNA_family = miR.family, seed = Seed.m8),
+             by = "seed", relationship = "many-to-many") %>%
+  group_by(UTR_region, miRNA_family) %>%
+  summarise(TarBase_miRNAs_in_region = paste(sort(unique(tarbase_mirna)), collapse = ";"),
+            .groups = "drop")
+
+## Member miRNAs of each family
+family_members <- targetscan_human %>%
+  distinct(miR.family, MiRBase.ID) %>%
+  group_by(miR.family) %>%
+  summarise(n_member_miRNAs = dplyr::n(),
+            n_member_miRNAs_expressed_in_blood = sum(without_arm(MiRBase.ID) %in%
+                                                       without_arm(blood_mirnas)),
+            member_miRNAs = paste(sort(MiRBase.ID), collapse = ";"), .groups = "drop")
+
+yes_no <- function(flag) ifelse(flag, "Yes", "No")
+
+## Region x feature cells with at least one site
+nonzero_cells <- function(count_matrix, feature_column) {
+  cell_index <- which(count_matrix > 0, arr.ind = TRUE)
+  tibble(UTR_region = rownames(count_matrix)[cell_index[, 1]],
+         !!feature_column := colnames(count_matrix)[cell_index[, 2]],
+         n_sites = as.integer(count_matrix[cell_index]))
+}
+
+mirna_sites <- nonzero_cells(mirna_site_counts, "miRNA_family") %>%
+  left_join(mirna_families %>%
+              dplyr::select(miRNA_family = miR.family, seed_m8 = Seed.m8, expressed_in_blood),
+            by = "miRNA_family") %>%
+  left_join(family_members, by = c("miRNA_family" = "miR.family")) %>%
+  left_join(tarbase_support, by = c("UTR_region", "miRNA_family")) %>%
+  mutate(TarBase_validated_in_region = !is.na(TarBase_miRNAs_in_region),
+         doubly_validated = expressed_in_blood & TarBase_validated_in_region)
+
+table_s3 <- region_annotation %>%
+  dplyr::select(UTR_region, UTR_region_coordinates, UTR_region_width_nt, gene,
+                region_fate, dPUD, APA_FDR) %>%
+  inner_join(mirna_sites, by = "UTR_region") %>%
+  transmute(UTR_region, UTR_region_coordinates, UTR_region_width_nt, gene, region_fate,
+            dPUD, APA_FDR,
+            miRNA_database = "TargetScan (conserved miRNA families)",
+            miRNA_family, seed_m8, member_miRNAs, n_member_miRNAs,
+            n_member_miRNAs_expressed_in_blood, n_sites,
+            expressed_in_blood_miRBlood = yes_no(expressed_in_blood),
+            TarBase_validated_in_region = yes_no(TarBase_validated_in_region),
+            TarBase_miRNAs_in_region,
+            doubly_validated            = yes_no(doubly_validated)) %>%
+  arrange(match(UTR_region, region_annotation$UTR_region), desc(n_sites), miRNA_family)
+write_xlsx(table_s3, file.path(table_dir, "Table_S3_miRNA_sites.xlsx"))
+```
+
+```{r mirna_evidence_tiers}
+## Sites per region at each evidence tier
+count_sites_by_tier <- function(site_table, experimental_column) {
+  tiers <- list(all          = site_table,
+                experimental = filter(site_table, .data[[experimental_column]] == "Yes"),
+                validated    = filter(site_table, doubly_validated == "Yes"))
+  bind_rows(lapply(names(tiers), function(tier) {
+    tiers[[tier]] %>%
+      group_by(UTR_region) %>% summarise(n_sites = sum(n_sites), .groups = "drop") %>%
+      right_join(region_annotation["UTR_region"], by = "UTR_region") %>%
+      mutate(n_sites = replace_na(n_sites, 0L), tier = tier)
+  }))
+}
+
+mirna_tiers <- count_sites_by_tier(table_s3, "TarBase_validated_in_region")
+```
+
+# 6. RNA-binding protein sites (Supplementary Table S4, Figure 3C)
+
+`transite` hit counts per region; `RBP_HGNC` is the current symbol of the motif label `RBP`.
+
+```{r rbp_sites}
+## DNA -> RNA
+dna_to_rna <- function(sequences)
+  as.character(RNAStringSet(chartr("T", "U", as.character(sequences))))
+
+## Hit counts per RBP label
+score_rbp_motifs <- function(sequences) {
+  motifs <- transite::get_motifs()
+  scored <- transite::score_transcripts(dna_to_rna(sequences), motifs = motifs)
+  motif_rbps <- lapply(motifs, transite::get_rbps)
+  hits_per_motif <- do.call(cbind, scored$absolute_hits)   # sequences x motifs
+  rbp_labels <- unique(na.omit(unlist(motif_rbps)))
+  hits_per_rbp <- matrix(0L, nrow = length(sequences), ncol = length(rbp_labels),
+                         dimnames = list(names(sequences), rbp_labels))
+  for (motif_index in seq_along(motifs))
+    for (rbp in motif_rbps[[motif_index]])
+      if (!is.na(rbp) && rbp %in% rbp_labels)
+        hits_per_rbp[, rbp] <- hits_per_rbp[, rbp] + hits_per_motif[, motif_index]
+  hits_per_rbp
+}
+
+## Legacy -> current HGNC symbol (1:1 resolutions only)
+resolve_rbp_symbols <- function(rbp_labels) {
+  unique_labels <- unique(rbp_labels)
+  resolved <- setNames(rep(NA_character_, length(unique_labels)), unique_labels)
+  current_symbols <- AnnotationDbi::keys(org.Hs.eg.db, "SYMBOL")
+  is_current <- unique_labels %in% current_symbols
+  resolved[is_current] <- unique_labels[is_current]
+  uppercase_match <- match(toupper(unique_labels), toupper(current_symbols))
+  fixable <- is.na(resolved) & !is.na(uppercase_match)
+  resolved[fixable] <- current_symbols[uppercase_match[fixable]]
+
+  resolve_by <- function(keys, keytype, key_for_label) {
+    mapping <- suppressMessages(tryCatch(AnnotationDbi::select(
+      org.Hs.eg.db, keys = key_for_label(keys), keytype = keytype, columns = "SYMBOL"),
+      error = function(e) NULL))
+    if (is.null(mapping)) return(resolved)
+    mapping <- mapping[!is.na(mapping$SYMBOL), ]
+    for (label in keys) {
+      candidate_symbols <- unique(mapping$SYMBOL[mapping[[keytype]] == key_for_label(label)])
+      if (length(candidate_symbols) == 1) resolved[label] <- candidate_symbols
+    }
+    resolved
+  }
+  if (anyNA(resolved)) resolved <- resolve_by(names(resolved)[is.na(resolved)], "ALIAS", toupper)
+  if (anyNA(resolved)) resolved <- resolve_by(names(resolved)[is.na(resolved)], "ENSEMBL", identity)
+  ## star-PAP is TUT1
+  if ("STAR-PAP" %in% names(resolved) && is.na(resolved[["STAR-PAP"]]))
+    resolved[["STAR-PAP"]] <- "TUT1"
+  resolved[rbp_labels]
+}
+
+## Region x RBP logical: POSTAR2 CLIP peak overlaps the region
+find_clip_peaks_in_regions <- function(regions, rbp_symbols) {
+  rbp_symbols <- sort(unique(na.omit(rbp_symbols)))
+  peak_in_region <- matrix(FALSE, length(regions), length(rbp_symbols),
+                           dimnames = list(names(regions), rbp_symbols))
+  has_clip_data <- setNames(rep(FALSE, length(rbp_symbols)), rbp_symbols)
+  for (rbp_symbol in rbp_symbols) {
+    site_file <- file.path(postar_sites_dir, paste0(rbp_symbol, ".sites.tsv.gz"))
+    if (!file.exists(site_file)) next
+    clip_sites <- data.table::fread(site_file, header = FALSE, showProgress = FALSE,
+      col.names = c("chr", "start", "end", "strand", "rbp", "protocol", "cell", "region", "gene"))
+    if (nrow(clip_sites) == 0) next
+    has_clip_data[rbp_symbol] <- TRUE
+    overlaps <- findOverlaps(GRanges(clip_sites$chr, IRanges(clip_sites$start, clip_sites$end)),
+                             regions[, 0], ignore.strand = TRUE)
+    peak_in_region[unique(S4Vectors::subjectHits(overlaps)), rbp_symbol] <- TRUE
+  }
+  list(peak_in_region = peak_in_region, has_clip_data = has_clip_data)
+}
+
+rbp_site_counts <- rbind(score_rbp_motifs(lost_sequences), score_rbp_motifs(gained_sequences))
+rbp_symbol_of_label <- resolve_rbp_symbols(colnames(rbp_site_counts))
+clip_peaks <- find_clip_peaks_in_regions(c(lost_regions, gained_regions),
+                                         unique(na.omit(unname(rbp_symbol_of_label))))
+
+## Re-key peaks onto the motif labels
+label_symbols <- unname(rbp_symbol_of_label[colnames(rbp_site_counts)])
+has_symbol_column <- !is.na(label_symbols) & label_symbols %in% colnames(clip_peaks$peak_in_region)
+clip_peak_in_region <- matrix(FALSE, nrow(rbp_site_counts), ncol(rbp_site_counts),
+                              dimnames = dimnames(rbp_site_counts))
+clip_peak_in_region[, has_symbol_column] <-
+  clip_peaks$peak_in_region[, label_symbols[has_symbol_column], drop = FALSE]
+
+## Genes tested for expression in section 1.
+expressed_genes <- unique(na.omit(read.csv(dge_results_file)$GeneSymbol))
+
+rbp_sites <- nonzero_cells(rbp_site_counts, "RBP") %>%
+  mutate(RBP_HGNC = unname(rbp_symbol_of_label[RBP]),
+         expressed_in_PBMC = !is.na(RBP_HGNC) & RBP_HGNC %in% expressed_genes,
+         POSTAR2_CLIP_data_available = !is.na(RBP_HGNC) &
+           RBP_HGNC %in% names(clip_peaks$has_clip_data)[clip_peaks$has_clip_data],
+         POSTAR2_CLIP_peak_in_region = clip_peak_in_region[cbind(UTR_region, RBP)],
+         doubly_validated = expressed_in_PBMC & POSTAR2_CLIP_peak_in_region)
+
+table_s4_by_label <- region_annotation %>%
+  dplyr::select(UTR_region, UTR_region_coordinates, UTR_region_width_nt, gene,
+                region_fate, dPUD, APA_FDR) %>%
+  inner_join(rbp_sites, by = "UTR_region") %>%
+  transmute(UTR_region, UTR_region_coordinates, UTR_region_width_nt, gene, region_fate,
+            dPUD, APA_FDR,
+            RBP_database = "transite (RNAcompete / SELEX motifs)",
+            RBP, RBP_HGNC, n_sites,
+            expressed_in_PBMC           = yes_no(expressed_in_PBMC),
+            POSTAR2_CLIP_data_available = yes_no(POSTAR2_CLIP_data_available),
+            POSTAR2_CLIP_peak_in_region = yes_no(POSTAR2_CLIP_peak_in_region),
+            doubly_validated            = yes_no(doubly_validated)) %>%
+  arrange(match(UTR_region, region_annotation$UTR_region), desc(n_sites), RBP)
+
+## Merge labels that share an HGNC symbol
+symbols_with_several_labels <- table_s4_by_label %>%
+  distinct(RBP, RBP_HGNC) %>% filter(!is.na(RBP_HGNC)) %>%
+  count(RBP_HGNC) %>% filter(n > 1) %>% pull(RBP_HGNC)
+table_s4 <- table_s4_by_label %>%
+  mutate(RBP = ifelse(RBP_HGNC %in% symbols_with_several_labels, RBP_HGNC, RBP)) %>%
+  group_by(across(-n_sites)) %>%
+  summarise(n_sites = sum(n_sites), .groups = "drop") %>%
+  relocate(n_sites, .after = RBP_HGNC) %>%
+  arrange(match(UTR_region, region_annotation$UTR_region), desc(n_sites), RBP)
+write_xlsx(table_s4, file.path(table_dir, "Table_S4_RBP_sites.xlsx"))
+
+## Evidence tiers as for the miRNAs
+rbp_tiers <- count_sites_by_tier(table_s4_by_label, "POSTAR2_CLIP_peak_in_region")
+```
+
+# 7. Figures
+
+## Figure style
+
+```{r figure_style}
+colour_up      <- "#EF5703"   # proximal shift
+colour_down    <- "#3A9AB2"   # distal shift
+colour_neutral <- "#999999"   # not significant
+
+base_font_size         <- 12
+font_size_title        <- 14
+font_size_axis_title   <- 14
+font_size_axis_text    <- 12
+font_size_legend_title <- 12
+font_size_legend_text  <- 11
+
+theme_set(theme_cowplot(font_size = base_font_size))
+
+theme_transparent <- theme(
+  plot.background       = element_rect(fill = "transparent", colour = NA),
+  panel.background      = element_rect(fill = "transparent", colour = NA),
+  legend.background     = element_rect(fill = "transparent", colour = NA),
+  legend.box.background = element_rect(fill = "transparent", colour = NA),
+  legend.key            = element_rect(fill = "transparent", colour = NA),
+  strip.background      = element_rect(fill = "transparent", colour = NA))
+
+save_panel <- function(plot, panel_name, width, height) {
+  output_path <- file.path(figure_dir, paste0(panel_name, ".svg"))
+  ggsave(output_path, plot + theme_transparent, device = svglite::svglite,
+         width = width, height = height, bg = "transparent")
+}
+```
+
+## Figure 3A: volcano plot
+
+```{r fig3a_volcano, fig.width = 7, fig.height = 4}
+volcano_data <- apa_results %>%
+  filter(is.finite(bbeb_dPUD), is.finite(bbeb_pval)) %>%
+  left_join(region_annotation %>% dplyr::select(pair_id, UTR_region), by = "pair_id") %>%
+  mutate(direction = factor(direction, levels = c("Non-Significant", "Distal shift",
+                                                  "Proximal shift")),
+         minus_log10_fdr = -log10(pmax(bbeb_FDR, 1e-300)))
+
+plot_fig3a <- ggplot(volcano_data, aes(bbeb_dPUD, minus_log10_fdr)) +
+  geom_point(data = filter(volcano_data, direction == "Non-Significant"),
+             colour = colour_neutral, size = 0.8, alpha = 0.4) +
+  geom_point(data = filter(volcano_data, direction != "Non-Significant"),
+             aes(colour = direction), size = 2.5) +
+  scale_colour_manual(values = c(`Proximal shift` = colour_up, `Distal shift` = colour_down),
+                      guide = "none") +
+  geom_vline(xintercept = c(-dpud_threshold, dpud_threshold),
+             linetype = "dashed", colour = "grey40") +
+  geom_hline(yintercept = -log10(fdr_threshold), linetype = "dashed", colour = "grey40") +
+  geom_text_repel(data = filter(volcano_data, direction != "Non-Significant"),
+                  aes(label = UTR_region), size = 3.5, box.padding = 0.5, force = 10,
+                  segment.size = 0.2, min.segment.length = 0, max.overlaps = Inf,
+                  seed = random_seed,
+                  max.time = Inf) +
+  scale_x_continuous(limits = c(-0.5, 0.5)) +
+  labs(x = expression(Delta * "PUD (After" - "Before)"), y = expression(-log[10] * "(FDR)")) +
+  theme_bw(base_size = base_font_size) +
+  theme(axis.text  = element_text(size = font_size_axis_text),
+        axis.title = element_text(size = font_size_axis_title, face = "bold"))
+
+print(plot_fig3a)
+save_panel(plot_fig3a, "Fig3A", width = 7, height = 4)
+```
+
+## Site-density lollipop (Figures 3B and 3C)
+
+```{r lollipop_builder}
+tier_labels <- c(all          = "Motif-derived sites",
+                 experimental = "Experimentally validated sites",
+                 validated    = "Experimentally validated sites (blood)")
+tier_shapes <- c(all = 21, experimental = 22, validated = 16)
+tier_sizes  <- c(all = 3, experimental = 3.5, validated = 1.8)
+
+plot_site_density_lollipop <- function(sites_by_tier, x_axis_label) {
+  density_long <- sites_by_tier %>%
+    left_join(region_annotation %>%
+                dplyr::select(UTR_region, UTR_region_width_nt, region_fate),
+              by = "UTR_region") %>%
+    mutate(sites_per_kb = n_sites / UTR_region_width_nt * 1000,
+           direction    = ifelse(grepl("^Lost", region_fate), "Proximal shift", "Distal shift"),
+           row_label    = sprintf("%s (%s nt)", UTR_region,
+                                  format(UTR_region_width_nt, big.mark = ",", trim = TRUE)),
+           tier         = factor(tier, levels = names(tier_labels)))
+
+  ## y levels: proximal rows on top, then alphabetical
+  row_order <- density_long %>%
+    filter(tier == "all") %>%
+    arrange(direction == "Proximal shift", desc(UTR_region)) %>%
+    pull(row_label)
+  density_long <- mutate(density_long, row_label = factor(row_label, levels = row_order))
+
+  density_wide <- density_long %>%
+    dplyr::select(row_label, direction, tier, sites_per_kb) %>%
+    pivot_wider(names_from = tier, values_from = sites_per_kb)
+
+  ggplot(density_long, aes(x = sites_per_kb, y = row_label)) +
+    geom_segment(data = density_wide,
+                 aes(x = validated, xend = all, y = row_label, yend = row_label,
+                     colour = direction),
+                 linewidth = 1, alpha = 0.5) +
+    geom_point(aes(colour = direction, shape = tier, size = tier),
+               fill = "white", stroke = 1) +
+    scale_size_manual(values = tier_sizes, guide = "none") +
+    scale_colour_manual(values = c(`Proximal shift` = colour_up, `Distal shift` = colour_down),
+                        guide = "none") +
+    scale_shape_manual(values = tier_shapes, labels = tier_labels, name = NULL,
+                       guide = guide_legend(ncol = 1, override.aes = list(
+                         colour = "black", size = 4.5))) +
+    scale_x_continuous(limits = c(0, NA), expand = expansion(mult = c(0, 0.05))) +
+    coord_cartesian(clip = "off") +
+    labs(x = x_axis_label, y = NULL) +
+    theme(axis.text.y     = element_text(size = font_size_axis_text - 1),
+          axis.text.x     = element_text(size = font_size_axis_text),
+          axis.title      = element_text(size = font_size_axis_title),
+          legend.text     = element_text(size = font_size_axis_title),
+          legend.key.size = unit(1.6, "lines"),
+          legend.position = "bottom",
+          legend.location = "plot")
+}
+```
+
+## Figure 3B: miRNA site density per region
+
+```{r fig3b_mirna_lollipop, fig.width = 4, fig.height = 3.79}
+plot_mirna_lollipop <- plot_site_density_lollipop(mirna_tiers, "miRNA sites per kb")
+
+print(plot_mirna_lollipop)
+save_panel(plot_mirna_lollipop, "Fig3B", width = 4, height = 3.79)
+```
+
+## Figure 3C: RBP site density per region
+
+```{r fig3c_rbp_lollipop, fig.width = 4, fig.height = 3.79}
+plot_rbp_lollipop <- plot_site_density_lollipop(rbp_tiers, "RBP sites per kb")
+
+print(plot_rbp_lollipop)
+save_panel(plot_rbp_lollipop, "Fig3C", width = 4, height = 3.79)
+```
+
+## Supplementary Figure 4: GSEA
+
+```{r suppfig4_gsea_dotplots, fig.width = 7, fig.height = 6}
+n_terms_shown    <- 20
+term_wrap_width  <- 45   # characters per line
+
+colours_p_value <- rev(as.character(
+  wesanderson::wes_palette("Zissou1Continuous", 100, type = "continuous")))
+
+gsea_panels <- c(SuppFig4A = "GO_BP", SuppFig4B = "GO_MF", SuppFig4C = "GO_CC",
+                 SuppFig4D = "Reactome", SuppFig4E = "Hallmark")
+gsea_panel_titles <- c(GO_BP = "GO Biological Process", GO_MF = "GO Molecular Function",
+                       GO_CC = "GO Cellular Component", Reactome = "Reactome",
+                       Hallmark = "MSigDB Hallmark")
+
+for (panel in names(gsea_panels)) {
+  database <- gsea_panels[[panel]]
+  terms_shown <- gsea_tables[[database]] %>%
+    filter(pvalue < nominal_p_cutoff) %>%
+    arrange(pvalue) %>%
+    slice_head(n = n_terms_shown) %>%
+    mutate(Description = str_wrap(Description, term_wrap_width))
+
+  gsea_plot <- ggplot(terms_shown, aes(NES, reorder(Description, -pvalue),
+                                       size = setSize, colour = pvalue)) +
+    geom_vline(xintercept = 0, linetype = "dashed", colour = "grey40") +
+    geom_point() +
+    scale_colour_gradientn(colours = colours_p_value, name = "Nominal p",
+                           guide = guide_colourbar(raster = FALSE)) +
+    scale_size_continuous(range = c(3, 8), name = "Set size") +
+    labs(x = "NES (+ve = proximal / shorter 3'UTR end)", y = NULL,
+         title = gsea_panel_titles[[database]]) +
+    theme(axis.text.y  = element_text(size = font_size_axis_text - 2),
+          axis.text.x  = element_text(size = font_size_axis_text),
+          axis.title   = element_text(size = font_size_axis_title),
+          plot.title   = element_text(size = font_size_title),
+          legend.title = element_text(size = font_size_legend_title),
+          legend.text  = element_text(size = font_size_legend_text))
+
+  print(gsea_plot)
+  save_panel(gsea_plot, panel, width = 7, height = 6)
+}
+```
+
+```{r session_info}
+sessionInfo()
+```

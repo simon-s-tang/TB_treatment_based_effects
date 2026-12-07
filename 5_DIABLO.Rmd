@@ -1,0 +1,783 @@
+---
+title: "5. Multi-omic integration with DIABLO"
+subtitle: "Expression, splicing and polyadenylation jointly separating PBMC samples before vs after tuberculosis treatment"
+author: "Simon Tang"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+<!-- ==========================================================================
+     5_DIABLO.Rmd — Results section 5: multi-omic integration with DIABLO
+
+     INPUTS
+       input/1_DGE/
+         features.csv                  sample sheet; uses sample, time,
+                                       patient_id
+         msigdb_2026.1_hallmark.tsv    MSigDB 2026.1 Hallmark gene sets
+       output/1_DGE/
+         vst_matrix.csv                variance-stabilised expression
+         deseq_results.csv             DESeq2 results, After vs Before
+       output/2_AS/
+         psi_matrix_covered.csv.gz     PSI of every covered event, per library
+         psi_event_meta.csv            one metadata row per PSI-matrix row
+         significant_events.csv        the DASEs with their rMATS columns
+       output/3_APA/
+         pud_matrix.csv                per-library PUD of each pair
+         apa_significant_events.csv    significant pairs
+
+     OUTPUTS
+       output/tables/Table_S7_Component1_Features.xlsx   Supplementary Table S7
+       output/tables/Table_S8_Component2_Features.xlsx   Supplementary Table S8
+       output/figures/Fig5A.svg, Fig5B.svg               Figure 5 panels
+       output/figures/SuppFig5A.svg ... SuppFig5C.svg    Supplementary Figure 5 panels (design 0.1)
+       output/figures/SuppFig6A.svg ... SuppFig6C.svg    Supplementary Figure 6 panels (design 0.9)
+       output/figures/SuppFig7A.svg ... SuppFig7C.svg    Supplementary Figure 7 panels (design 0.5)
+       output/figures/SuppFig8A.svg, SuppFig8B.svg       Supplementary Figure 8 panels
+     ========================================================================== -->
+
+```{r knitr_options, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# 0. Setup
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(mixOmics)
+  library(igraph)
+  library(clusterProfiler)
+  library(ReactomePA)
+  library(org.Hs.eg.db)
+  library(ComplexHeatmap)
+  library(circlize)
+  library(cowplot)
+  library(svglite)
+  library(writexl)
+  library(tidyverse)
+})
+```
+
+All paths are relative to the repo root.
+
+```{r paths}
+input_dir  <- file.path("input", "1_DGE")
+figure_dir <- file.path("output", "figures")
+table_dir  <- file.path("output", "tables")
+for (output_folder in c(figure_dir, table_dir))
+  dir.create(output_folder, recursive = TRUE, showWarnings = FALSE)
+
+sample_sheet_file    <- file.path(input_dir, "features.csv")
+hallmark_file        <- file.path(input_dir, "msigdb_2026.1_hallmark.tsv")
+vst_file             <- file.path("output", "1_DGE", "vst_matrix.csv")
+deseq_results_file   <- file.path("output", "1_DGE", "deseq_results.csv")
+psi_matrix_file      <- file.path("output", "2_AS", "psi_matrix_covered.csv.gz")
+psi_event_meta_file  <- file.path("output", "2_AS", "psi_event_meta.csv")
+splicing_events_file <- file.path("output", "2_AS", "significant_events.csv")
+pud_matrix_file      <- file.path("output", "3_APA", "pud_matrix.csv")
+apa_events_file      <- file.path("output", "3_APA", "apa_significant_events.csv")
+```
+
+Every analysis parameter is set here.
+
+```{r parameters}
+random_seed <- 12345
+set.seed(random_seed)
+
+## Timepoints, as coded in the `time` column of the sample sheet.
+timepoint_before <- "before"
+timepoint_after  <- "after"
+
+## DIABLO design values, in the order of Supplementary Figures 5, 6 and 7
+design_values        <- c(0.1, 0.9, 0.5)
+design_figure_names  <- c("SuppFig5", "SuppFig6", "SuppFig7")
+primary_design_value <- 0.5
+
+## Model settings
+diablo_ncomp          <- 2
+top_n_features        <- 10000  # most variable features per layer
+keepx_per_component   <- 50     # features per layer and component
+splicing_event_types  <- c("SE", "A3SS", "A5SS", "MXE", "RI")
+
+## Single-layer reference sets
+deg_fdr_threshold <- 0.05  # DESeq2 FDR
+
+## Networks (Figure 5)
+edge_threshold <- 0.8                      # |similarity| for an edge
+network_aspect <- c(width = 2, height = 1)
+
+## Pathway enrichment
+ora_min_set_size    <- 10
+ora_max_set_size    <- 500
+ora_pvalue_cutoff   <- 1
+ora_fdr_threshold   <- 0.05  # pathways in Tables S7 and S8
+go_simplify_cutoff  <- 0.7
+ora_databases       <- c("GO_BP", "GO_MF", "GO_CC", "Reactome", "Hallmark")
+```
+
+# 1. Input data
+
+```{r load_samples}
+## Paired libraries only, before then after, each by patient id
+sample_sheet <- read.csv(sample_sheet_file)
+
+paired_patients <- intersect(sample_sheet$patient_id[sample_sheet$time == timepoint_before],
+                             sample_sheet$patient_id[sample_sheet$time == timepoint_after])
+
+paired_sample_order <- sample_sheet %>%
+  filter(patient_id %in% paired_patients) %>%
+  arrange(factor(time, c(timepoint_before, timepoint_after)), patient_id) %>%
+  pull(sample)
+```
+
+```{r load_layers}
+vst_matrix <- as.matrix(read.csv(vst_file, row.names = 1, check.names = FALSE))
+deseq_results_table <- read.csv(deseq_results_file)
+
+psi_matrix_raw <- as.data.frame(data.table::fread(
+  psi_matrix_file, colClasses = list(character = 1)))
+psi_event_meta <- read.csv(psi_event_meta_file)
+psi_event_meta$feature <- unlist(lapply(splicing_event_types, function(event_type)
+  make.unique(paste0(event_type, "_", psi_event_meta$gene[psi_event_meta$event_type == event_type]))))
+rownames(psi_event_meta) <- psi_event_meta$feature
+psi_matrix <- as.matrix(psi_matrix_raw[, -1])
+rownames(psi_matrix) <- psi_event_meta$feature
+
+pud_table <- read.csv(pud_matrix_file, check.names = FALSE)
+pud_matrix <- as.matrix(pud_table[, setdiff(names(pud_table), c("pair_id", "gene"))])
+rownames(pud_matrix) <- pud_table$pair_id
+pud_pair_gene <- setNames(pud_table$gene, pud_table$pair_id)
+
+diablo_samples <- Reduce(intersect, list(paired_sample_order, colnames(vst_matrix),
+                                         colnames(psi_matrix), colnames(pud_matrix)))
+vst_matrix <- vst_matrix[, diablo_samples]
+psi_matrix <- psi_matrix[, diablo_samples]
+pud_matrix <- pud_matrix[, diablo_samples]
+
+sample_info <- sample_sheet[match(diablo_samples, sample_sheet$sample), ]
+timepoint   <- factor(sample_info$time, levels = c(timepoint_before, timepoint_after))
+patient_id  <- sample_info$patient_id
+```
+
+# 2. DIABLO input blocks
+
+```{r build_blocks}
+## Missing values are replaced by the feature's mean over the other libraries
+impute_and_transpose <- function(feature_matrix) {
+  missing_cells <- which(is.na(feature_matrix), arr.ind = TRUE)
+  if (nrow(missing_cells))
+    feature_matrix[missing_cells] <- rowMeans(feature_matrix, na.rm = TRUE)[missing_cells[, 1]]
+  t(feature_matrix)
+}
+
+remove_near_zero_variance <- function(sample_by_feature) {
+  near_zero <- mixOmics::nearZeroVar(sample_by_feature)
+  if (length(near_zero$Position))
+    sample_by_feature[, -near_zero$Position, drop = FALSE]
+  else sample_by_feature
+}
+
+top_variable_features <- function(sample_by_feature, n_keep) {
+  if (ncol(sample_by_feature) <= n_keep) return(sample_by_feature)
+  most_variable <- order(apply(sample_by_feature, 2, var), decreasing = TRUE)[seq_len(n_keep)]
+  sample_by_feature[, most_variable, drop = FALSE]
+}
+
+candidate_blocks <- list(Expression = impute_and_transpose(vst_matrix),
+                         Splicing   = impute_and_transpose(psi_matrix),
+                         APA        = impute_and_transpose(pud_matrix))
+variable_blocks <- lapply(candidate_blocks, remove_near_zero_variance)
+diablo_blocks   <- lapply(variable_blocks, top_variable_features, n_keep = top_n_features)
+layer_names     <- names(diablo_blocks)
+layer_pairs     <- combn(layer_names, 2, simplify = FALSE)
+
+## APA features are named PA_<gene>, with site indices for genes with several pairs
+apa_site_index <- function(site_id) sub("^.*\\.([0-9]+)(\\.[A-Za-z0-9]+)?$", "\\1", site_id)
+apa_pair_id <- colnames(diablo_blocks$APA)
+apa_gene    <- unname(pud_pair_gene[apa_pair_id])
+apa_site_tag <- sprintf("%sv%s", apa_site_index(sub("\\|.*", "", apa_pair_id)),
+                        apa_site_index(sub(".*\\|", "", apa_pair_id)))
+apa_genes_with_several_pairs <- names(which(table(apa_gene) > 1))
+apa_feature <- make.unique(
+  paste0("PA_", ifelse(apa_gene %in% apa_genes_with_several_pairs,
+                       sprintf("%s.%s", apa_gene, apa_site_tag), apa_gene)),
+  sep = "_")
+colnames(diablo_blocks$APA) <- apa_feature
+apa_feature_gene     <- setNames(apa_gene, apa_feature)
+apa_feature_site_tag <- setNames(apa_site_tag, apa_feature)
+apa_feature_pair     <- setNames(apa_pair_id, apa_feature)
+
+## Feature -> gene symbol, and the tag that tells apart features of one gene
+feature_to_gene <- list(Expression = function(feature) feature,
+                        Splicing   = function(feature) unname(psi_event_meta[feature, "gene"]),
+                        APA        = function(feature) unname(apa_feature_gene[feature]))
+feature_to_tag  <- list(Expression = function(feature) rep(NA_character_, length(feature)),
+                        Splicing   = function(feature) unname(psi_event_meta[feature, "event_type"]),
+                        APA        = function(feature) unname(apa_feature_site_tag[feature]))
+```
+
+```{r centre_blocks}
+## DIABLO is fitted on within-patient variation (patient mean subtracted)
+centre_within_patient <- function(blocks, patient_id) {
+  patient_design <- data.frame(patient = patient_id)
+  lapply(blocks, function(block) suppressMessages(withinVariation(block, patient_design)))
+}
+
+drop_zero_variance <- function(blocks) {
+  lapply(blocks, function(block)
+    block[, apply(block, 2, var) > .Machine$double.eps^0.5, drop = FALSE])
+}
+
+centred_blocks <- drop_zero_variance(centre_within_patient(diablo_blocks, patient_id))
+```
+
+# 3. Single-layer reference sets
+
+```{r single_layer_sets}
+## Gene-level reference sets for the lollipop colours
+splicing_events <- read.csv(splicing_events_file)
+apa_events      <- read.csv(apa_events_file)
+single_layer_genes <- list(
+  Expression = unique(na.omit(deseq_results_table$GeneSymbol[
+    !is.na(deseq_results_table$padj) & deseq_results_table$padj < deg_fdr_threshold])),
+  Splicing   = unique(na.omit(splicing_events$geneSymbol)),
+  APA        = unique(na.omit(apa_events$gene)))
+```
+
+# 4. DIABLO fits at three design values (Supplementary Figures 5-7)
+
+```{r fit_designs}
+make_design_matrix <- function(layer_names, design_value) {
+  design_matrix <- matrix(design_value, length(layer_names), length(layer_names),
+                          dimnames = list(layer_names, layer_names))
+  diag(design_matrix) <- 0
+  design_matrix
+}
+
+## Display labels, numbered when a gene has several features
+label_features <- function(genes, tags, layer) {
+  labels <- as.character(genes)
+  if (identical(layer, "Splicing")) {
+    has_tag <- !is.na(tags) & nzchar(tags)
+    labels[has_tag] <- sprintf("%s (%s)", labels[has_tag], tags[has_tag])
+  }
+  occurrence <- stats::ave(seq_along(labels), labels, FUN = seq_along)
+  is_repeated <- labels %in% names(which(table(labels) > 1))
+  labels[is_repeated] <- sprintf("%s #%d", labels[is_repeated], occurrence[is_repeated])
+  labels
+}
+
+keepx_by_layer <- lapply(centred_blocks, function(block)
+  rep(pmin(keepx_per_component, ncol(block)), diablo_ncomp))
+
+list_selected_features <- function(fit) {
+  selected_features <- do.call(rbind, lapply(layer_names, function(layer)
+    do.call(rbind, lapply(seq_len(diablo_ncomp), function(component) {
+      selected_variables <- selectVar(fit, block = layer, comp = component)[[layer]]
+      data.frame(Feature = selected_variables$name, Loading = selected_variables$value[[1]],
+                 View = layer, Component = component)
+    }))))
+  selected_features$Gene <- NA_character_
+  selected_features$Tag  <- NA_character_
+  for (layer in layer_names) {
+    in_layer <- selected_features$View == layer
+    selected_features$Gene[in_layer] <- feature_to_gene[[layer]](selected_features$Feature[in_layer])
+    selected_features$Tag[in_layer]  <- feature_to_tag[[layer]](selected_features$Feature[in_layer])
+  }
+  ## Labels are made on the unique features of a layer
+  label_of_feature <- unlist(lapply(layer_names, function(layer) {
+    unique_features <- unique(selected_features[selected_features$View == layer,
+                                                c("Feature", "Gene", "Tag")])
+    setNames(label_features(unique_features$Gene, unique_features$Tag, layer),
+             unique_features$Feature)
+  }))
+  selected_features$Label      <- unname(label_of_feature[selected_features$Feature])
+  selected_features$AbsLoading <- abs(selected_features$Loading)
+  selected_features$In_single_layer <- unname(mapply(
+    function(gene, layer) !is.na(gene) && gene %in% single_layer_genes[[layer]],
+    selected_features$Gene, selected_features$View))
+  selected_features
+}
+
+fit_design <- function(design_value) {
+  fit <- block.splsda(centred_blocks, timepoint, ncomp = diablo_ncomp, keepX = keepx_by_layer,
+                      design = make_design_matrix(layer_names, design_value))
+  selected_features <- list_selected_features(fit)
+
+  ## Sample plot data: each layer's scores plus the consensus
+  sample_scores <- do.call(rbind, lapply(c(layer_names, "Consensus"), function(block_name) {
+    scores <- if (block_name == "Consensus")
+      Reduce(`+`, lapply(layer_names, function(layer) fit$variates[[layer]])) / length(layer_names)
+    else fit$variates[[block_name]]
+    data.frame(Sample = diablo_samples, Block = block_name,
+               Component_1 = scores[, 1], Component_2 = scores[, 2],
+               Timepoint = as.character(timepoint))
+  }))
+  sample_scores$Block <- factor(sample_scores$Block, levels = c(layer_names, "Consensus"))
+
+  ## Lollipop data, one table per component and layer
+  lollipop_panels <- expand.grid(View = layer_names, Component = seq_len(diablo_ncomp),
+                                 stringsAsFactors = FALSE)
+  lollipop_data <- lapply(seq_len(nrow(lollipop_panels)), function(panel) {
+    panel_features <- selected_features[
+      selected_features$View == lollipop_panels$View[panel] &
+      selected_features$Component == lollipop_panels$Component[panel], ]
+    panel_features[order(-panel_features$AbsLoading),
+                   c("Label", "AbsLoading", "In_single_layer")]
+  })
+  names(lollipop_data) <- sprintf("comp%d_%s", lollipop_panels$Component, lollipop_panels$View)
+
+  list(fit = fit, selected_features = selected_features,
+       sample_scores = sample_scores, lollipop_data = lollipop_data)
+}
+
+design_fits <- lapply(design_values, fit_design)
+names(design_fits) <- as.character(design_values)
+```
+
+# 5. The primary fit and the heatmap matrices (Supplementary Figure 8)
+
+```{r primary_fit}
+## Everything from here on uses the primary design value
+primary_fit       <- design_fits[[as.character(primary_design_value)]]
+primary_model     <- primary_fit$fit
+selected_features <- primary_fit$selected_features
+
+features_on_component <- function(component) {
+  setNames(lapply(layer_names, function(layer)
+    unique(selected_features$Feature[selected_features$View == layer &
+                                     selected_features$Component == component])),
+    layer_names)
+}
+
+build_heatmap_matrix <- function(component) {
+  component_features <- features_on_component(component)
+  feature_matrix <- t(do.call(cbind, lapply(layer_names, function(layer)
+    diablo_blocks[[layer]][, component_features[[layer]], drop = FALSE])))
+  component_selection <- selected_features[selected_features$Component == component, ]
+  row_annotation <- component_selection[match(rownames(feature_matrix), component_selection$Feature),
+                                        c("Feature", "Label", "View", "Loading")]
+  rownames(row_annotation) <- NULL
+  list(matrix = feature_matrix, row_annotation = row_annotation)
+}
+heatmap_inputs <- list(SuppFig8A = build_heatmap_matrix(1), SuppFig8B = build_heatmap_matrix(2))
+```
+
+# 6. Pathway enrichment of the selected genes (Supplementary Tables S7 and S8)
+
+```{r run_pooled_ora}
+## ORA of the genes behind the selected features, pooled across the three layers
+universe_genes <- sort(unique(na.omit(unlist(lapply(layer_names, function(layer)
+  feature_to_gene[[layer]](colnames(diablo_blocks[[layer]])))))))
+hallmark_term_to_gene <- read.delim(hallmark_file, colClasses = "character",
+                                    na.strings = character(0))
+
+## One ORA per database
+run_ora <- function(foreground_symbols, universe_symbols) {
+  to_entrez <- function(symbols)
+    suppressMessages(bitr(symbols, "SYMBOL", "ENTREZID", org.Hs.eg.db)$ENTREZID)
+  ora_results <- list()
+  for (ontology in c("BP", "MF", "CC")) {
+    go_result <- enrichGO(gene = foreground_symbols, universe = universe_symbols,
+                          OrgDb = org.Hs.eg.db, keyType = "SYMBOL", ont = ontology,
+                          pAdjustMethod = "BH", pvalueCutoff = ora_pvalue_cutoff,
+                          qvalueCutoff = ora_pvalue_cutoff,
+                          minGSSize = ora_min_set_size, maxGSSize = ora_max_set_size)
+    ora_results[[paste0("GO_", ontology)]] <-
+      if (is.null(go_result) || !nrow(as.data.frame(go_result))) go_result
+      else clusterProfiler::simplify(go_result, by = "p.adjust", cutoff = go_simplify_cutoff,
+                                     measure = "Wang", select_fun = min)
+  }
+  ora_results$Reactome <- ReactomePA::enrichPathway(
+    gene = to_entrez(foreground_symbols), universe = to_entrez(universe_symbols),
+    organism = "human", pAdjustMethod = "BH", pvalueCutoff = ora_pvalue_cutoff,
+    qvalueCutoff = ora_pvalue_cutoff, minGSSize = ora_min_set_size,
+    maxGSSize = ora_max_set_size, readable = TRUE)
+  ora_results$Hallmark <- enricher(
+    gene = foreground_symbols, universe = universe_symbols, TERM2GENE = hallmark_term_to_gene,
+    pAdjustMethod = "BH", pvalueCutoff = ora_pvalue_cutoff, qvalueCutoff = ora_pvalue_cutoff,
+    minGSSize = ora_min_set_size, maxGSSize = ora_max_set_size)
+  lapply(ora_results[ora_databases], function(ora_result)
+    if (is.null(ora_result)) data.frame() else as.data.frame(ora_result))
+}
+
+pooled_ora <- lapply(1:diablo_ncomp, function(component) {
+  foreground_genes <- sort(unique(na.omit(
+    selected_features$Gene[selected_features$Component == component])))
+  list(foreground = foreground_genes, ora = run_ora(foreground_genes, universe_genes))
+})
+names(pooled_ora) <- c("comp1", "comp2")
+```
+
+# 7. Component networks (Figure 5)
+
+```{r build_networks}
+## Features in different layers are linked when the product of their correlations
+## with their own layer's component score is at least edge_threshold
+build_component_network <- function(component) {
+  component_features <- features_on_component(component)
+  own_layer_correlation <- lapply(layer_names, function(layer)
+    cor(centred_blocks[[layer]][, component_features[[layer]], drop = FALSE],
+        primary_model$variates[[layer]][, component])[, 1])
+  names(own_layer_correlation) <- layer_names
+
+  edges <- do.call(rbind, lapply(layer_pairs, function(layer_pair) {
+    similarity <- outer(own_layer_correlation[[layer_pair[1]]], own_layer_correlation[[layer_pair[2]]])
+    linked <- which(abs(similarity) >= edge_threshold, arr.ind = TRUE)
+    if (!nrow(linked)) return(NULL)
+    data.frame(from = rownames(similarity)[linked[, 1]], to = colnames(similarity)[linked[, 2]],
+               r = similarity[linked])
+  }))
+  edges$Correlation <- ifelse(edges$r > 0, "Positive", "Negative")
+
+  network_graph <- graph_from_data_frame(edges[, c("from", "to", "r")], directed = FALSE)
+  component_selection <- selected_features[selected_features$Component == component, ]
+  nodes <- data.frame(Feature = V(network_graph)$name)
+  nodes <- cbind(nodes, component_selection[match(nodes$Feature, component_selection$Feature),
+                                            c("View", "Label", "Loading")])
+  nodes$Own_variate_r <- unlist(own_layer_correlation, use.names = FALSE)[
+    match(nodes$Feature, unlist(lapply(own_layer_correlation, names)))]
+  nodes$Degree   <- as.integer(igraph::degree(network_graph)[nodes$Feature])
+  nodes$Hub_rank <- order(order(-nodes$Degree, -abs(nodes$Own_variate_r), -abs(nodes$Loading)))
+
+  ## Force-directed layout rescaled to the aspect box
+  set.seed(random_seed)
+  layout <- prcomp(layout_with_fr(network_graph, weights = rep(1, ecount(network_graph))))$x[, 1:2]
+  fill_axis <- function(coordinate, extent)
+    (coordinate - min(coordinate)) / diff(range(coordinate)) * extent
+  layout <- cbind(fill_axis(layout[, 1], network_aspect[["width"]]),
+                  fill_axis(layout[, 2], network_aspect[["height"]]))
+  nodes$x <- layout[match(nodes$Feature, V(network_graph)$name), 1]
+  nodes$y <- layout[match(nodes$Feature, V(network_graph)$name), 2]
+  rownames(nodes) <- NULL
+
+  list(edges = edges, nodes = nodes[order(nodes$Hub_rank), ])
+}
+
+networks <- list(Fig5A = build_component_network(1), Fig5B = build_component_network(2))
+```
+
+# 8. Supplementary Tables S7 and S8
+
+S7 = component 1
+S8 = component 2
+
+```{r write_tables_s7_s8}
+table_files <- c(comp1 = "Table_S7_Component1_Features.xlsx",
+                 comp2 = "Table_S8_Component2_Features.xlsx")
+before_samples <- diablo_samples[timepoint == timepoint_before]
+after_samples  <- diablo_samples[timepoint == timepoint_after]
+
+## Measured (not imputed) values
+mean_by_timepoint <- function(measured_matrix, rows) {
+  data.frame(Mean_Before = unname(rowMeans(measured_matrix[rows, before_samples, drop = FALSE], na.rm = TRUE)),
+             Mean_After  = unname(rowMeans(measured_matrix[rows, after_samples,  drop = FALSE], na.rm = TRUE)))
+}
+
+build_feature_table <- function(component) {
+  pathways <- do.call(rbind, lapply(ora_databases, function(database) {
+    database_terms <- pooled_ora[[component]]$ora[[database]]
+    if (!nrow(database_terms)) return(NULL)
+    database_terms <- database_terms[database_terms$p.adjust < ora_fdr_threshold, , drop = FALSE]
+    if (!nrow(database_terms)) return(NULL)
+    data.frame(Database = database, ID = database_terms$ID, Pathway = database_terms$Description,
+               GeneRatio = database_terms$GeneRatio, BgRatio = database_terms$BgRatio,
+               FoldEnrichment = database_terms$FoldEnrichment, p_value = database_terms$pvalue,
+               FDR = database_terms$p.adjust, q_value = database_terms$qvalue,
+               Gene_count = database_terms$Count, Genes = database_terms$geneID)
+  }))
+  pathways <- pathways[order(pathways$FDR, pathways$p_value), ]
+  enriched_genes <- sort(unique(unlist(strsplit(pathways$Genes, "/"))))
+  component_number <- as.integer(sub("comp", "", component))
+  enriched_features <- selected_features[selected_features$Component == component_number &
+                                         selected_features$Gene %in% enriched_genes, ]
+
+  expression_features <- enriched_features[enriched_features$View == "Expression", ]
+  expression_sheet <- cbind(data.frame(Gene = expression_features$Gene, Feature = expression_features$Label),
+                            mean_by_timepoint(vst_matrix, expression_features$Feature))
+  names(expression_sheet)[3:4] <- c("Mean_VST_Before", "Mean_VST_After")
+
+  splicing_features <- enriched_features[enriched_features$View == "Splicing", ]
+  event_meta <- psi_event_meta[splicing_features$Feature, ]
+  splicing_sheet <- cbind(
+    data.frame(Gene = splicing_features$Gene, Feature = splicing_features$Label,
+               rMATS_event = sprintf("%s; %s (%s); %s", event_meta$event_id, event_meta$chr,
+                                     event_meta$strand, event_meta$coordinates)),
+    mean_by_timepoint(psi_matrix, splicing_features$Feature))
+  names(splicing_sheet)[4:5] <- c("Mean_PSI_Before", "Mean_PSI_After")
+
+  apa_features <- enriched_features[enriched_features$View == "APA", ]
+  apa_pairs    <- unname(apa_feature_pair[apa_features$Feature])
+  apa_sheet <- cbind(data.frame(Gene = apa_features$Gene, Feature = apa_features$Label,
+                                PolyA_site_pair = apa_pairs),
+                     mean_by_timepoint(pud_matrix, apa_pairs))
+  names(apa_sheet)[4:5] <- c("Mean_PUD_Before", "Mean_PUD_After")
+
+  list(Enriched_pathways = pathways,
+       Expression = expression_sheet[order(expression_sheet$Gene), ],
+       Splicing   = splicing_sheet[order(splicing_sheet$Gene), ],
+       APA        = apa_sheet[order(apa_sheet$Gene), ])
+}
+
+feature_tables <- lapply(setNames(names(table_files), names(table_files)), build_feature_table)
+for (component in names(table_files))
+  write_xlsx(feature_tables[[component]], file.path(table_dir, table_files[[component]]))
+```
+
+# 9. Figures
+
+## Figure style
+
+```{r figure_style}
+colour_up      <- "#EF5703"   # higher after treatment; positive edge
+colour_down    <- "#3A9AB2"   # higher before treatment; negative edge
+colour_neutral <- "#999999"   # not significant
+colour_timepoint <- setNames(c("#E1AF00", "#27652C"), c(timepoint_before, timepoint_after))
+timepoint_labels <- c("Before", "After")
+colour_layer <- c(Expression = "#02A99B", Splicing = "#8B2D72", APA = "#B1AE1E")
+
+base_font_size         <- 12
+font_size_title        <- 14
+font_size_axis_title   <- 14
+font_size_axis_text    <- 12
+font_size_legend_title <- 12
+font_size_legend_text  <- 11
+font_size_feature      <- 6    # lollipop y axis
+line_width_thin        <- 0.4
+
+theme_set(theme_cowplot(font_size = base_font_size) +
+  theme(plot.title   = element_text(size = font_size_title),
+        axis.title   = element_text(size = font_size_axis_title),
+        axis.text    = element_text(size = font_size_axis_text),
+        legend.title = element_text(size = font_size_legend_title),
+        legend.text  = element_text(size = font_size_legend_text),
+        strip.background = element_rect(fill = "grey92", colour = NA)))
+
+theme_transparent <- theme(
+  plot.background       = element_rect(fill = "transparent", colour = NA),
+  panel.background      = element_rect(fill = "transparent", colour = NA),
+  legend.background     = element_rect(fill = "transparent", colour = NA),
+  legend.box.background = element_rect(fill = "transparent", colour = NA),
+  legend.key            = element_rect(fill = "transparent", colour = NA))
+
+save_panel <- function(plot, panel_name, width, height) {
+  output_path <- file.path(figure_dir, paste0(panel_name, ".svg"))
+  ggsave(output_path, plot + theme_transparent, device = svglite::svglite,
+         width = width, height = height, bg = "transparent")
+}
+
+save_heatmap <- function(heatmap, panel_name, width, height) {
+  output_path <- file.path(figure_dir, paste0(panel_name, ".svg"))
+  svglite::svglite(output_path, width = width, height = height, bg = "transparent")
+  draw(heatmap, merge_legend = TRUE, background = "transparent")
+  invisible(dev.off())
+}
+```
+
+## Supplementary Figures 5A, 6A, 7A: sample plots
+
+```{r suppfig_sample_plots, fig.width = 5, fig.height = 5}
+plot_sample_scores <- function(sample_scores) {
+  sample_scores$Timepoint <- factor(sample_scores$Timepoint,
+                                    levels = c(timepoint_before, timepoint_after))
+  ggplot(sample_scores, aes(Component_1, Component_2, colour = Timepoint,
+                            fill = Timepoint, shape = Timepoint)) +
+    stat_ellipse(aes(group = Timepoint), type = "t", level = 0.95,
+                 linewidth = line_width_thin, show.legend = FALSE) +
+    geom_point(size = 2.8, stroke = 0.7, alpha = 0.9) +
+    facet_wrap(~ Block, nrow = 2, scales = "free") +
+    scale_colour_manual(values = colour_timepoint, labels = timepoint_labels,
+                        name = NULL, aesthetics = c("colour", "fill")) +
+    scale_shape_manual(values = c(21, 24), labels = timepoint_labels, name = NULL) +
+    labs(x = "Component 1", y = "Component 2") +
+    theme(legend.position = "bottom", legend.justification = "center")
+}
+
+for (design_index in seq_along(design_fits)) {
+  sample_plot <- plot_sample_scores(design_fits[[design_index]]$sample_scores)
+  print(sample_plot)
+  save_panel(sample_plot, paste0(design_figure_names[design_index], "A"), width = 5, height = 5)
+}
+```
+
+## Supplementary Figures 5B, 6B, 7B and 5C, 6C, 7C: variable contributions
+
+```{r suppfig_lollipops, fig.width = 10.5, fig.height = 5.5}
+lollipop_titles <- c(Expression = "Expression", Splicing = "Alternative Splicing",
+                     APA = "Alternative Polyadenylation")
+
+## Loadings are normalised within a layer
+plot_lollipop <- function(lollipop_data, title) {
+  lollipop_data$Label  <- factor(lollipop_data$Label, levels = rev(lollipop_data$Label))
+  lollipop_data$Status <- ifelse(lollipop_data$In_single_layer, "shared", "novel")
+  ggplot(lollipop_data, aes(AbsLoading, Label, colour = Status)) +
+    geom_segment(aes(x = 0, xend = AbsLoading, yend = Label), linewidth = line_width_thin) +
+    geom_point(size = 1.8) +
+    scale_colour_manual(values = c(shared = colour_up, novel = "black"),
+                        labels = c(shared = "Also in single layer analysis",
+                                   novel = "DIABLO only"),
+                        name = NULL, drop = FALSE) +
+    scale_x_continuous(expand = expansion(mult = c(0, 0.05))) +
+    labs(x = "Variable contribution", y = NULL, title = title) +
+    theme(axis.text.y = element_text(size = font_size_feature),
+          legend.position = "bottom",
+          legend.location = "plot",
+          legend.justification = "left")
+}
+
+for (design_index in seq_along(design_fits)) {
+  for (component in 1:diablo_ncomp) {
+    lollipop_row <- plot_grid(plotlist = lapply(layer_names, function(layer)
+      plot_lollipop(design_fits[[design_index]]$lollipop_data[[sprintf("comp%d_%s", component, layer)]],
+                    lollipop_titles[[layer]])), nrow = 1)
+    print(lollipop_row)
+    save_panel(lollipop_row, paste0(design_figure_names[design_index], c("B", "C")[component]),
+               width = 10.5, height = 5.5)
+  }
+}
+```
+
+## Supplementary Figures 8A and 8B: heatmaps of the selected features
+
+```{r suppfig8_heatmaps, fig.width = 4.5, fig.height = 9}
+build_heatmap <- function(heatmap_input) {
+  z_scores <- t(scale(t(heatmap_input$matrix)))
+  z_limit  <- max(abs(z_scores), na.rm = TRUE)
+  timepoint_bar <- HeatmapAnnotation(
+    Timepoint = timepoint, col = list(Timepoint = colour_timepoint),
+    show_annotation_name = FALSE,
+    annotation_legend_param = list(Timepoint = list(
+      labels = timepoint_labels,
+      title_gp = grid::gpar(fontsize = font_size_legend_title),
+      labels_gp = grid::gpar(fontsize = font_size_legend_text))))
+  Heatmap(z_scores, name = "z-score",
+          col = colorRamp2(c(-z_limit, 0, z_limit), c(colour_down, "white", colour_up)),
+          top_annotation = timepoint_bar,
+          row_split = factor(heatmap_input$row_annotation$View, levels = layer_names),
+          column_split = timepoint, column_title = NULL,
+          row_labels = heatmap_input$row_annotation$Label,
+          row_names_gp = grid::gpar(fontsize = 4),
+          show_column_names = FALSE,
+          row_title_gp = grid::gpar(fontsize = font_size_legend_title),
+          heatmap_legend_param = list(title_gp = grid::gpar(fontsize = font_size_legend_title),
+                                      labels_gp = grid::gpar(fontsize = font_size_legend_text)),
+          ## Keeps the Before | After slice order
+          cluster_rows = TRUE, cluster_columns = TRUE, cluster_column_slices = FALSE,
+          show_row_dend = FALSE)
+}
+
+for (panel in names(heatmap_inputs)) {
+  heatmap <- build_heatmap(heatmap_inputs[[panel]])
+  draw(heatmap, merge_legend = TRUE, background = "transparent")
+  save_heatmap(heatmap, panel, width = 4.5, height = 9)
+}
+```
+
+## Figures 5A and 5B: component networks
+
+```{r fig5_networks, fig.width = 9, fig.height = 3.9}
+n_labelled_features <- 10     # labelled features per network
+label_gap     <- 0.08
+label_margin  <- 0.95
+label_padding <- 0.1
+label_font_size <- 3.5
+legend_rel_heights <- c(1, 0.13, 0.1)
+
+add_edge_coordinates <- function(edges, nodes) {
+  edges$x    <- nodes$x[match(edges$from, nodes$Feature)]
+  edges$y    <- nodes$y[match(edges$from, nodes$Feature)]
+  edges$xend <- nodes$x[match(edges$to,   nodes$Feature)]
+  edges$yend <- nodes$y[match(edges$to,   nodes$Feature)]
+  edges
+}
+
+## Label the top features by |r| in a left and a right column
+position_r_labels <- function(nodes) {
+  top_nodes <- nodes[order(-abs(nodes$Own_variate_r)), ][
+    seq_len(min(n_labelled_features, nrow(nodes))), ]
+  top_nodes <- top_nodes[order(top_nodes$x), ]
+  top_nodes$side <- ifelse(seq_len(nrow(top_nodes)) <= ceiling(nrow(top_nodes) / 2), "left", "right")
+  x_range <- range(nodes$x)
+  y_range <- range(nodes$y)
+  labelled <- do.call(rbind, lapply(split(top_nodes, top_nodes$side), function(side_nodes) {
+    side_nodes <- side_nodes[order(-side_nodes$y), ]
+    side_nodes$label_y <- if (nrow(side_nodes) == 1) mean(y_range) else
+      seq(y_range[2], y_range[1], length.out = nrow(side_nodes))
+    side_nodes$label_x <- if (side_nodes$side[1] == "left") x_range[1] - label_gap else
+      x_range[2] + label_gap
+    side_nodes$hjust <- if (side_nodes$side[1] == "left") 1 else 0
+    side_nodes
+  }))
+  gene_symbol <- sub(" .*", "", labelled$Label)
+  suffix      <- sub("^[^ ]*", "", labelled$Label)
+  labelled$name_expression <- ifelse(
+    nzchar(suffix),
+    sprintf('bolditalic("%s") * bold("%s")', gene_symbol, suffix),
+    sprintf('bolditalic("%s")', gene_symbol))
+  labelled$r_text <- sprintf("r = %.3f", labelled$Own_variate_r)
+  labelled
+}
+
+plot_network <- function(network) {
+  nodes  <- network$nodes
+  edges  <- add_edge_coordinates(network$edges, nodes)
+  labelled <- position_r_labels(nodes)
+  x_range <- range(nodes$x)
+  y_range <- range(nodes$y)
+  ggplot() +
+    geom_segment(data = edges, aes(x, y, xend = xend, yend = yend, colour = Correlation),
+                 linewidth = line_width_thin, alpha = 0.3) +
+    scale_colour_manual(values = c(Positive = colour_up, Negative = colour_down),
+                        name = "Edge sign",
+                        guide = guide_legend(override.aes = list(alpha = 1, linewidth = 1))) +
+    geom_segment(data = labelled, aes(x, y, xend = label_x, yend = label_y),
+                 colour = "grey40", linewidth = 0.3) +
+    geom_point(data = nodes, aes(x, y, fill = View, size = Degree),
+               shape = 21, colour = "white", stroke = 0.3) +
+    scale_fill_manual(values = colour_layer, name = "Layer") +
+    scale_size_continuous(range = c(1.5, 5), name = "Degree") +
+    guides(fill = guide_legend(override.aes = list(size = 3)),
+           size = guide_legend(override.aes = list(fill = colour_neutral, colour = colour_neutral))) +
+    geom_text(data = labelled, aes(label_x, label_y, label = name_expression, hjust = hjust),
+              colour = unname(colour_layer[labelled$View]), parse = TRUE, vjust = -0.15,
+              size = label_font_size) +
+    geom_text(data = labelled, aes(label_x, label_y, label = r_text, hjust = hjust),
+              colour = unname(colour_layer[labelled$View]), fontface = "bold", vjust = 1.15,
+              size = label_font_size) +
+    coord_fixed(xlim = c(x_range[1] - label_margin, x_range[2] + label_margin),
+                ylim = c(y_range[1] - label_padding, y_range[2] + label_padding),
+                clip = "off") +
+    theme_void(base_size = base_font_size) +
+    theme(legend.position = "bottom", legend.box = "horizontal",
+          legend.title = element_text(size = font_size_legend_text),
+          legend.text  = element_text(size = font_size_legend_text))
+}
+
+## The legend is split into two lines stacked under the network
+legend_lines <- list(c("colour", "fill"), "size")
+stack_legend_lines <- function(network_plot) {
+  get_legend_line <- function(kept_guides) {
+    dropped_guides <- setdiff(unlist(legend_lines), kept_guides)
+    get_plot_component(
+      network_plot + do.call(guides, setNames(rep(list("none"), length(dropped_guides)), dropped_guides)),
+      "guide-box-bottom")
+  }
+  plot_grid(plotlist = c(list(network_plot + theme(legend.position = "none")),
+                         lapply(legend_lines, get_legend_line)),
+            ncol = 1, rel_heights = legend_rel_heights)
+}
+
+for (panel in names(networks)) {
+  network <- networks[[panel]]
+  network_plot <- stack_legend_lines(plot_network(network))
+  print(network_plot)
+  save_panel(network_plot, panel, width = 9, height = 3.9)
+}
+```
+
+```{r session_info}
+sessionInfo()
+```

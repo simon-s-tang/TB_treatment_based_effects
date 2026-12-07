@@ -1,0 +1,499 @@
+---
+title: "1. Differential gene expression"
+subtitle: "PBMC transcriptome before vs after tuberculosis treatment"
+author: "Simon Tang"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+<!-- ==========================================================================
+     1_DGE.Rmd — Results section 1: differential gene expression
+
+     INPUTS (input/1_DGE/)
+       gene_counts.csv              gene counts per HGNC symbol (GENCODE v49)
+       features.csv                 sample sheet; uses sample, time,
+                                    patient_id
+       msigdb_2026.1_hallmark.tsv   MSigDB 2026.1 Hallmark gene sets
+
+     OUTPUTS
+       output/1_DGE/deseq_results.csv        DESeq2 results, After vs Before
+       output/1_DGE/vst_matrix.csv           variance-stabilised expression
+       output/1_DGE/GSEA_Cluster_Output.csv  gene sets of the Fig 1B network
+       output/tables/Table_S2_DGE_GSEA.xlsx  Supplementary Table S2
+       output/figures/Fig1A.svg, Fig1B.svg   Figure 1 panels
+       output/figures/SuppFig1A.svg, SuppFig1B.svg   Supplementary Figure 1 panels
+     ========================================================================== -->
+
+```{r knitr_options, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# 0. Setup
+
+```{r packages}
+suppressPackageStartupMessages({
+  library(DESeq2)
+  library(org.Hs.eg.db)
+  library(clusterProfiler)
+  library(ReactomePA)
+  library(enrichplot)
+  library(igraph)
+  library(tidygraph)
+  library(ggraph)
+  library(ggforce)
+  library(ggrepel)
+  library(cowplot)
+  library(svglite)
+  library(writexl)
+  library(tidyverse)
+})
+```
+
+All paths are relative to the repo root.
+
+```{r paths}
+input_dir   <- file.path("input", "1_DGE")
+handoff_dir <- file.path("output", "1_DGE")    # read by later sections
+figure_dir  <- file.path("output", "figures")
+table_dir   <- file.path("output", "tables")
+for (output_folder in c(handoff_dir, figure_dir, table_dir))
+  dir.create(output_folder, recursive = TRUE, showWarnings = FALSE)
+
+gene_counts_file  <- file.path(input_dir, "gene_counts.csv")
+sample_sheet_file <- file.path(input_dir, "features.csv")
+hallmark_file     <- file.path(input_dir, "msigdb_2026.1_hallmark.tsv")
+```
+
+Every analysis parameter is set here.
+
+```{r parameters}
+random_seed <- 12345
+set.seed(random_seed)
+
+## Timepoints: A = before treatment and B = after treatment.
+timepoint_before <- "before"
+timepoint_after  <- "after"
+
+## Differential expression
+fdr_threshold           <- 0.05  
+log2fc_threshold        <- 1.5   
+min_count_per_gene      <- 10    # a gene must reach this many reads...
+min_fraction_of_samples <- 0.25  # ...in at least this fraction of each timepoint's libraries
+
+## Gene set enrichment
+gsea_min_set_size  <- 10
+gsea_max_set_size  <- 250   
+gsea_pvalue_cutoff <- 0.05
+go_simplify_cutoff <- 0.7
+
+## Pathway network (Fig 1B)
+network_sets_per_database <- 10  # most significant sets per database in the Fig 1B network
+network_walktrap_steps    <- 4   # impacts number of clusters generated
+```
+
+# 1. Input data
+
+```{r load_inputs}
+gene_counts  <- read.csv(gene_counts_file, row.names = 1, check.names = FALSE)
+sample_sheet <- read.csv(sample_sheet_file)
+rownames(sample_sheet) <- sample_sheet$sample
+sample_metadata <- sample_sheet[colnames(gene_counts), ]
+sample_metadata$patient_id <- factor(sample_metadata$patient_id)
+sample_metadata$time <- factor(sample_metadata$time,
+                               levels = c(timepoint_before, timepoint_after))
+
+## Patients sampled at both timepoints, with their two libraries.
+paired_samples <- inner_join(
+  sample_metadata %>% filter(time == timepoint_before) %>%
+    dplyr::select(patient_id, sample_before = sample),
+  sample_metadata %>% filter(time == timepoint_after) %>%
+    dplyr::select(patient_id, sample_after = sample),
+  by = "patient_id") %>%
+  arrange(patient_id)
+```
+
+# 2. Treatment effect on gene expression (Figure 1A)
+
+```{r fit_deseq_model}
+keep_expressed_genes <- function(deseq_dataset, timepoint) {
+  count_matrix <- counts(deseq_dataset)
+  keep <- rep(TRUE, nrow(count_matrix))
+  for (level in unique(timepoint)) {
+    level_columns <- which(timepoint == level)
+    n_required    <- ceiling(length(level_columns) * min_fraction_of_samples)
+    keep <- keep &
+      rowSums(count_matrix[, level_columns, drop = FALSE] >= min_count_per_gene) >= n_required
+  }
+  deseq_dataset[keep, ]
+}
+
+deseq_dataset <- DESeqDataSetFromMatrix(countData = gene_counts, colData = sample_metadata,
+                                        design = ~ patient_id + time)
+deseq_dataset <- keep_expressed_genes(deseq_dataset, deseq_dataset$time)
+deseq_dataset <- DESeq(deseq_dataset)
+
+## Variance-stabilised expression:
+vst_matrix <- assay(vst(deseq_dataset, blind = FALSE))
+
+deseq_results <- results(deseq_dataset,
+                         contrast = c("time", timepoint_after, timepoint_before))
+deseq_results_table <- as.data.frame(deseq_results) %>%
+  rownames_to_column("GeneSymbol") %>%
+  arrange(pvalue) %>%
+  filter(!is.na(padj))
+```
+
+Hand-off files for the later sections:
+
+```{r write_deseq_handoffs}
+write.csv(deseq_results_table, file.path(handoff_dir, "deseq_results.csv"), row.names = FALSE)
+write.csv(data.frame(GeneSymbol = rownames(vst_matrix), vst_matrix, check.names = FALSE),
+          file.path(handoff_dir, "vst_matrix.csv"), row.names = FALSE)
+```
+
+# 3. Gene set enrichment (Supplementary Table S2)
+
+```{r run_gsea}
+ranked_by_symbol <- deseq_results_table %>%
+  filter(!is.na(GeneSymbol), !is.na(stat)) %>%
+  arrange(desc(stat)) %>%
+  dplyr::select(GeneSymbol, ranking = stat)
+
+## Reactome is keyed by Entrez id:
+symbol_to_entrez <- suppressMessages(
+  bitr(ranked_by_symbol$GeneSymbol, fromType = "SYMBOL", toType = "ENTREZID",
+       OrgDb = org.Hs.eg.db))
+ranked_by_entrez <- ranked_by_symbol %>%
+  inner_join(symbol_to_entrez, by = c("GeneSymbol" = "SYMBOL")) %>%
+  dplyr::select(ENTREZID, ranking) %>%
+  distinct()
+
+gsea_ranking_symbol <- setNames(ranked_by_symbol$ranking, ranked_by_symbol$GeneSymbol)
+gsea_ranking_entrez <- setNames(ranked_by_entrez$ranking, ranked_by_entrez$ENTREZID)
+
+hallmark_term_to_gene <- read.delim(hallmark_file, colClasses = "character",
+                                    na.strings = character(0))
+
+gsea_results <- list()
+
+gsea_results$Reactome <- gsePathway(
+  geneList = gsea_ranking_entrez, organism = "human", pAdjustMethod = "BH",
+  pvalueCutoff = gsea_pvalue_cutoff, minGSSize = gsea_min_set_size,
+  maxGSSize = gsea_max_set_size, seed = TRUE, verbose = FALSE)
+
+for (ontology in c("BP", "CC", "MF")) {
+  go_result <- gseGO(
+    geneList = gsea_ranking_symbol, OrgDb = org.Hs.eg.db, keyType = "SYMBOL",
+    ont = ontology, pAdjustMethod = "BH", pvalueCutoff = gsea_pvalue_cutoff,
+    minGSSize = gsea_min_set_size, maxGSSize = gsea_max_set_size,
+    seed = TRUE, verbose = FALSE)
+  gsea_results[[paste0("GO_", ontology)]] <- clusterProfiler::simplify(
+    go_result, cutoff = go_simplify_cutoff, by = "p.adjust", select_fun = min,
+    measure = "Wang")
+}
+
+gsea_results$Hallmark <- GSEA(
+  geneList = gsea_ranking_symbol, TERM2GENE = hallmark_term_to_gene,
+  pAdjustMethod = "BH", pvalueCutoff = gsea_pvalue_cutoff,
+  minGSSize = gsea_min_set_size, maxGSSize = gsea_max_set_size,
+  seed = TRUE, verbose = FALSE)
+```
+
+**Supplementary Table S2.**
+
+```{r write_table_s2}
+table_s2_sheets <- lapply(
+  c(GO_BP = "GO_BP", GO_CC = "GO_CC", GO_MF = "GO_MF", Hallmark = "Hallmark", Reactome = "Reactome"),
+  function(database) as.data.frame(gsea_results[[database]]))
+write_xlsx(table_s2_sheets, file.path(table_dir, "Table_S2_DGE_GSEA.xlsx"))
+```
+
+# 4. Pathway similarity network (Figure 1B)
+
+```{r build_gsea_network}
+## Convert Reactome entrez ids to symbols for consistency
+entrez_to_symbol_string <- function(entrez_string) {
+  entrez_ids <- unlist(strsplit(entrez_string, "/"))
+  entrez_ids <- entrez_ids[grepl("^[0-9]+$", entrez_ids)]
+  symbols <- AnnotationDbi::mapIds(org.Hs.eg.db, entrez_ids, "SYMBOL", "ENTREZID",
+                                   multiVals = "first")
+  paste(na.omit(symbols), collapse = "/")
+}
+reactome_table <- as.data.frame(gsea_results$Reactome)
+reactome_table$core_enrichment <- suppressMessages(
+  sapply(reactome_table$core_enrichment, entrez_to_symbol_string, USE.NAMES = FALSE))
+
+database_tables <- list(
+  Reactome = reactome_table,
+  GO_BP    = as.data.frame(gsea_results$GO_BP),
+  GO_CC    = as.data.frame(gsea_results$GO_CC),
+  GO_MF    = as.data.frame(gsea_results$GO_MF),
+  Hallmark = as.data.frame(gsea_results$Hallmark))
+database_tables <- Filter(function(table) nrow(table) > 0, database_tables)
+for (database in names(database_tables))
+  database_tables[[database]]$Source <- database
+
+## The most significant sets per database. 
+network_sets <- bind_rows(lapply(database_tables, function(table) arrange(table, p.adjust))) %>%
+  group_by(Source) %>%
+  slice_min(order_by = p.adjust, n = network_sets_per_database, with_ties = FALSE) %>%
+  ungroup() %>%
+  as.data.frame()
+
+database_set_id <- setNames(network_sets$ID, make.unique(network_sets$Description))
+network_sets$ID <- make.unique(network_sets$Description)
+rownames(network_sets) <- network_sets$ID
+
+## enrichplot::pairwise_termsim() computes the Jaccard similarity between gene
+## sets that share leading-edge genes.
+leading_edge_long <- network_sets %>%
+  dplyr::select(ID, core_enrichment) %>%
+  separate_rows(core_enrichment, sep = "/")
+merged_gsea_object <- new("gseaResult",
+  result   = network_sets, organism = "Homo sapiens", setType = "GSEA",
+  geneSets = split(leading_edge_long$core_enrichment, leading_edge_long$ID),
+  geneList = sort(setNames(network_sets$NES, network_sets$ID), decreasing = TRUE),
+  keytype  = "SYMBOL")
+merged_gsea_object@params <- list(by = "NES", pvalueCutoff = 1)
+
+term_similarity   <- pairwise_termsim(merged_gsea_object, showCategory = nrow(network_sets))
+similarity_matrix <- term_similarity@termsim
+similarity_matrix[is.na(similarity_matrix)] <- 0
+similarity_matrix <- similarity_matrix[term_similarity@result$ID, term_similarity@result$ID]
+
+network_graph <- graph_from_adjacency_matrix(similarity_matrix, mode = "undirected",
+                                             weighted = TRUE, diag = FALSE)
+network_communities <- membership(cluster_walktrap(network_graph, steps = network_walktrap_steps))
+
+median_leading_edge_log2fc <- function(core_enrichment) {
+  leading_edge_genes <- unlist(strsplit(core_enrichment, "/"))
+  log2fc <- deseq_results_table$log2FoldChange[deseq_results_table$GeneSymbol %in% leading_edge_genes]
+  if (length(log2fc) > 0) median(log2fc) else NA_real_
+}
+network_node_table <- term_similarity@result %>%
+  mutate(Cluster       = as.integer(network_communities[ID]),
+         median_log2FC = sapply(core_enrichment, median_leading_edge_log2fc))
+
+network_tbl_graph <- as_tbl_graph(network_graph) %>%
+  activate(nodes) %>%
+  left_join(network_node_table, by = c("name" = "ID")) %>%
+  mutate(cluster = as.factor(network_communities[name]))
+
+set.seed(random_seed)
+gsea_network_layout <- create_layout(network_tbl_graph, layout = "fr")
+
+community_names <- c(
+  "1" = "Nucleic Acid Processing",
+  "2" = "Interferon Response",
+  "3" = "ECM, Coagulation and Inflammation",
+  "4" = "Humoral Immunity",
+  "5" = "Chromatin Structural Constituents")
+
+gsea_cluster_output <- network_node_table %>%
+  transmute(ID           = unname(database_set_id[ID]),
+            gene_set     = Description,
+            database     = Source,
+            cluster      = Cluster,
+            cluster_name = unname(community_names[as.character(Cluster)]),
+            setSize, enrichmentScore, NES, pvalue, p.adjust, qvalue, rank,
+            leading_edge, median_log2FC, core_enrichment) %>%
+  arrange(cluster, database, gene_set)
+
+write.csv(gsea_cluster_output, file.path(handoff_dir, "GSEA_Cluster_Output.csv"),
+          row.names = FALSE)
+```
+
+# 5. Published interferon signatures (Supplementary Figure 1)
+
+```{r define_interferon_signatures}
+## Panel order defines the lettering of Supplementary Figure 1.
+interferon_signatures <- list(
+  SuppFig1A = list(
+    # Berry et al. (2010) interferon-inducible genes
+    title = "Berry et al. (2010) signature",
+    genes = c("OAS1", "IFI6", "IFI44", "IFI44L", "OAS3", "IRF7", "IFIH1", "IFI16",
+              "IFIT3", "IFIT2", "OAS2", "IFITM3", "IFITM1", "GBP1", "GBP5", "STAT1",
+              "GBP2", "TAP1", "STAT2", "IFI35", "TAP2", "CD274", "SOCS1", "CXCL10", "IFIT5")),
+  SuppFig1B = list(
+    # Bloom et al. (2012) the red nodes (over-expressed genes) in Fig 2D
+    title = "Bloom et al. (2012) signature",
+    genes = c("IFI35", "IFIT3", "IFITM1", "IRF1", "JAK2", "SOCS1", "STAT1", "TAP1")))
+```
+
+```{r score_interferon_signatures}
+score_gene_set <- function(gene_symbols) {
+  genes_present <- intersect(gene_symbols, rownames(vst_matrix))
+  mean_expression <- colMeans(vst_matrix[genes_present, , drop = FALSE])
+  data.frame(patient = paired_samples$patient_id,
+             before  = unname(mean_expression[paired_samples$sample_before]),
+             after   = unname(mean_expression[paired_samples$sample_after]))
+}
+
+paired_wilcoxon <- function(scores) {
+  test <- wilcox.test(scores$after, scores$before, paired = TRUE, exact = FALSE)
+  z <- -qnorm(test$p.value / 2) * sign(mean(scores$after - scores$before))
+  list(effect_size = z / sqrt(2 * nrow(scores)),
+       p_label     = if (test$p.value < 0.001) "p<0.001" else sprintf("p=%.3f", test$p.value))
+}
+
+for (panel in names(interferon_signatures)) {
+  signature <- interferon_signatures[[panel]]
+  signature$scores <- score_gene_set(signature$genes)
+  signature$test   <- paired_wilcoxon(signature$scores)
+  interferon_signatures[[panel]] <- signature
+}
+```
+
+# 6. Figures
+
+## Figure style
+
+```{r figure_style}
+colour_up      <- "#EF5703"   # higher after treatment
+colour_down    <- "#3A9AB2"   # higher before treatment
+colour_neutral <- "#999999"   # not significant
+colour_timepoint <- setNames(c("#E1AF00", "#27652C"), c(timepoint_before, timepoint_after))
+timepoint_labels <- c("Before", "After")
+
+base_font_size         <- 12
+font_size_title        <- 14
+font_size_axis_title   <- 14
+font_size_axis_text    <- 12
+font_size_legend_title <- 12
+font_size_legend_text  <- 11
+
+theme_set(theme_cowplot(font_size = base_font_size))
+
+theme_transparent <- theme(
+  plot.background       = element_rect(fill = "transparent", colour = NA),
+  panel.background      = element_rect(fill = "transparent", colour = NA),
+  legend.background     = element_rect(fill = "transparent", colour = NA),
+  legend.box.background = element_rect(fill = "transparent", colour = NA),
+  legend.key            = element_rect(fill = "transparent", colour = NA),
+  strip.background      = element_rect(fill = "transparent", colour = NA))
+
+save_panel <- function(plot, panel_name, width, height) {
+  output_path <- file.path(figure_dir, paste0(panel_name, ".svg"))
+  ggsave(output_path, plot + theme_transparent, device = svglite::svglite,
+         width = width, height = height, bg = "transparent")
+}
+```
+
+## Figure 1A: volcano plot
+
+```{r fig1a_volcano, fig.width = 7, fig.height = 4}
+n_labelled_per_direction <- 5
+axis_limits_x <- c(-5, 5)
+axis_limits_y <- c(0, ceiling(-log10(quantile(deseq_results_table$padj, 0.001))))
+
+volcano_data <- deseq_results_table %>%
+  mutate(direction = case_when(
+    padj < fdr_threshold & log2FoldChange >=  log2fc_threshold ~ "up",
+    padj < fdr_threshold & log2FoldChange <= -log2fc_threshold ~ "down",
+    TRUE                                                       ~ "not_significant"))
+
+## deseq_results_table is sorted by p-value, so head() takes the most significant.
+genes_to_label <- c(
+  head(volcano_data$GeneSymbol[volcano_data$direction == "up"],   n_labelled_per_direction),
+  head(volcano_data$GeneSymbol[volcano_data$direction == "down"], n_labelled_per_direction))
+
+volcano_data <- volcano_data %>%
+  mutate(gene_label     = if_else(GeneSymbol %in% genes_to_label, GeneSymbol, ""),
+         minus_log10_padj = -log10(padj),
+         off_scale      = minus_log10_padj > axis_limits_y[2] |
+                          abs(log2FoldChange) > axis_limits_x[2],
+         minus_log10_padj = pmin(minus_log10_padj, axis_limits_y[2]),
+         log2FoldChange = pmax(pmin(log2FoldChange, axis_limits_x[2]), axis_limits_x[1]))
+
+plot_fig1a <- ggplot(volcano_data, aes(log2FoldChange, minus_log10_padj)) +
+  geom_point(aes(colour = direction, shape = off_scale), size = 1.5) +
+  scale_colour_manual(values = c(up = colour_up, down = colour_down,
+                                 not_significant = colour_neutral)) +
+  scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 17)) +   # circle, triangle
+  geom_vline(xintercept = c(-log2fc_threshold, log2fc_threshold),
+             linetype = "dashed", colour = "grey40") +
+  geom_hline(yintercept = -log10(fdr_threshold), linetype = "dashed", colour = "grey40") +
+  geom_text_repel(aes(label = gene_label), size = 3.5, box.padding = 0.5, force = 10,
+                  segment.size = 0.1, min.segment.length = 0.01, segment.alpha = 0.5,
+                  max.overlaps = Inf, seed = random_seed,
+                  max.time = Inf,   # stop on the iteration cap, not the clock, so labels reproduce
+                  ylim = c(NA, axis_limits_y[2] - 0.4)) +   # keep labels off the clamped row
+  scale_x_continuous(limits = axis_limits_x) +
+  scale_y_continuous(limits = axis_limits_y) +
+  labs(x = expression(log[2] * "(fold change)"), y = expression(-log[10] * "(FDR)")) +
+  theme_bw(base_size = base_font_size) +
+  theme(axis.text  = element_text(size = font_size_axis_text),
+        axis.title = element_text(size = font_size_axis_title),
+        legend.position = "none")
+
+print(plot_fig1a)
+save_panel(plot_fig1a, "Fig1A", width = 7, height = 4)
+```
+
+## Figure 1B: pathway similarity network
+
+```{r fig1b_network, fig.width = 8, fig.height = 6}
+plot_fig1b <- ggraph(gsea_network_layout) +
+  geom_mark_hull(aes(x, y, group = cluster), fill = "grey80", colour = NA,
+                 alpha = 0.3, expand = unit(5, "mm")) +
+  geom_edge_link(aes(alpha = weight), colour = "grey70", show.legend = FALSE) +
+  geom_node_point(aes(colour = median_log2FC, size = setSize)) +
+  scale_colour_gradient2(low = colour_down, mid = "white", high = colour_up, midpoint = 0,
+                         name = "median log2FC") +
+  scale_size_continuous(range = c(2, 8), name = "Set size") +
+  scale_x_continuous(expand = expansion(add = 0.8)) +   # keep the hulls inside the panel
+  scale_y_continuous(expand = expansion(add = 0.8)) +
+  guides(size   = guide_legend(order = 1),
+         colour = guide_colourbar(order = 2, display = "rectangles")) +
+  ## both legends side by side in the empty bottom-right corner
+  theme(legend.position        = "inside",
+        legend.position.inside = c(1, 0),
+        legend.justification   = c(1, 0),
+        legend.direction       = "vertical",
+        legend.box             = "horizontal",
+        legend.title.position  = "top",
+        legend.title = element_text(size = font_size_legend_title),
+        legend.text  = element_text(size = font_size_legend_text))
+
+print(plot_fig1b)
+save_panel(plot_fig1b, "Fig1B", width = 8, height = 6)
+```
+
+## Supplementary Figure 1: interferon signature scores
+
+```{r suppfig1_signature_boxplots, fig.width = 4, fig.height = 4}
+plot_signature_scores <- function(signature) {
+  scores_long <- signature$scores %>%
+    pivot_longer(c(before, after), names_to = "time", values_to = "mean_vst") %>%
+    mutate(time = factor(time, levels = c(timepoint_before, timepoint_after)))
+
+  ggplot(scores_long, aes(time, mean_vst)) +
+    geom_boxplot(aes(fill = time), width = 0.5, alpha = 0.6, outlier.shape = NA) +
+    geom_line(aes(group = patient), colour = "grey60", linewidth = 0.4) +
+    geom_point(aes(colour = time), size = 3) +
+    scale_fill_manual(values = colour_timepoint, guide = "none") +
+    scale_colour_manual(values = colour_timepoint, guide = "none") +
+    scale_x_discrete(labels = timepoint_labels) +
+    labs(title    = signature$title,
+         subtitle = sprintf("%s, r=%.2f", signature$test$p_label, signature$test$effect_size),
+         x = NULL, y = "Mean VST expression") +
+    theme(axis.text     = element_text(size = font_size_axis_text),
+          axis.title    = element_text(size = font_size_axis_title),
+          plot.title    = element_text(size = font_size_title),
+          plot.subtitle = element_text(size = 3.5 * .pt))
+}
+
+for (panel in names(interferon_signatures)) {
+  panel_plot <- plot_signature_scores(interferon_signatures[[panel]])
+  print(panel_plot)
+  save_panel(panel_plot, panel, width = 4, height = 4)
+}
+```
+
+```{r session_info}
+sessionInfo()
+```
