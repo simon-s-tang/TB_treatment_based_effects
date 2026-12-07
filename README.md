@@ -2,6 +2,8 @@
 
 Analysis code investigating the shifts in gene expression, splicing, and polyadenylation in PBMC bulk RNA-seq taken before and after tuberculosis treatment.
 
+For the snakemake pipeline used to quantify these three gene regulatory layers from the raw sequencing files, see Trident (https://github.com/simon-s-tang/trident).
+
 ## Repository layout
 
 ```
@@ -25,7 +27,7 @@ output/                           output files
 
 ## Data
 
-Processed patient-level data and the poly(A)-site annotation are available on Zenodo (DOI: XXX). Due to patient privacy and consent requirements, the raw sequencing data generated in this study are not publicly available (see Data availability statement in publication).
+Processed patient-level data and the poly(A)-site annotation are available on Zenodo (DOI: 10.5281/zenodo.24941960). Due to patient privacy and consent requirements, the raw sequencing data generated in this study are not publicly available (see Data availability statement in publication).
 
 ## How to run
 
@@ -59,6 +61,6 @@ python3 4_integrated_analysis_plot_4C.py
 
 ## Citation, archive and licence
 
-- Citation: [XXX]
-- Zenodo DOI: [XXX]
+- Citation: [Tang S, Zaragoza-Infante L, Fournier L, Xu ZM, Ait Oumelloul M, Hella J, Luisier R, Reither K, Gagneux S, Portevin D, Fellay J. Treatment-associated remodeling of gene expression, splicing, and polyadenylation in tuberculosis. medRxiv 2026.11.26.26368852 (2026). https://doi.org/10.64898/2026.11.26.26368852]
+- Zenodo DOI: [10.5281/zenodo.24941960]
 - Licence: GPL-3.0 (see `LICENSE`)
